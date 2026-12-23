@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "instance": "https://jira-test.invalid",
+  "projects": [
+    "TEST"
+  ],
+  "accounts": []
+}

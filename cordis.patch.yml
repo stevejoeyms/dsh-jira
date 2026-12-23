@@ -1,0 +1,3 @@
+- insert:
+    - id: jira-assistant
+      name: dsh-jira-assistant

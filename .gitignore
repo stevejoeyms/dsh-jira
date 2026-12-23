@@ -1,0 +1,15 @@
+node_modules/
+.playwright-cli/
+*.tmpdir/
+*.log
+.env
+*.secrets.json
+*.ledger.sqlite
+*.ledger.sqlite-*
+
+# Local-only artifacts and internal notes (not part of the public repository)
+*.tgz
+dsh-runtime.local.json
+verification.md
+REVIEW-*.md
+CHANGES-*.diff
