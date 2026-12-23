@@ -501,7 +501,8 @@ test('route: a corrupt secret store is reported as storeError STORE_CORRUPT and 
 test('route: the plugin registers the five real worklog tools; they fail closed on the empty template and never expose account data', { skip: noRoute }, async (t) => {
   // :memory: keeps the ledger out of the temp directory the fixture deletes afterwards.
   const r = await routeRig(t, undefined, { dbPath: ':memory:' });
-  assert.deepEqual(r.tools.map((x) => x.name), ['jira_query_issue', 'jira_preview_worklogs', 'jira_commit_worklogs', 'jira_receipt', 'jira_reconcile_worklogs']);
+  assert.deepEqual(r.tools.map((x) => x.name), ['jira_query_issue', 'jira_preview_worklogs', 'jira_commit_worklogs', 'jira_receipt', 'jira_reconcile_worklogs',
+    'jira_query_worklogs', 'jira_preview_restore', 'jira_preview_issue', 'jira_commit', 'jira_reconcile', 'jira_runs', 'jira_holidays', 'jira_doctor']);
   const originalFetch = globalThis.fetch; let fetched = 0;
   globalThis.fetch = async () => { fetched++; throw new Error('NETWORK_MUST_NOT_BE_CALLED'); };
   t.after(() => { globalThis.fetch = originalFetch; });

@@ -21,7 +21,9 @@ try {
   };
   const dir = await mkdtemp(join(tmpdir(), 'jira-smoke-'));
   apply(ctx, { configPath: join(dir, 'jira-assistant.json'), dbPath: ':memory:' });
-  assert.deepEqual(tools.map((x) => x.name), ['jira_query_issue', 'jira_preview_worklogs', 'jira_commit_worklogs', 'jira_receipt', 'jira_reconcile_worklogs']);
+  assert.deepEqual(tools.map((x) => x.name), ['jira_query_issue', 'jira_preview_worklogs', 'jira_commit_worklogs', 'jira_receipt',
+    'jira_reconcile_worklogs', 'jira_query_worklogs', 'jira_preview_restore', 'jira_preview_issue', 'jira_commit', 'jira_reconcile',
+    'jira_runs', 'jira_holidays', 'jira_doctor']);
   assert.equal(routes.length, 1);
   assert.equal(routes[0].kind, 'exact');
   assert.equal(routes[0].path, '/jira-assistant/config');
@@ -60,7 +62,17 @@ try {
     await assert.rejects(tools[2].execute({ batchId: randomUUID(), digest: 'a'.repeat(64) }), /BATCH_NOT_FOUND.*找不到这个台账/);
     await assert.rejects(tools[3].execute({ batchId: randomUUID() }), /BATCH_NOT_FOUND.*找不到这个台账/);
     await assert.rejects(tools[4].execute({ batchId: randomUUID() }), /BATCH_NOT_FOUND.*找不到这个台账/);
+    await assert.rejects(tools[5].execute({}), /SELECTOR_REQUIRED.*/);
+    await assert.rejects(tools[6].execute({ batchId: randomUUID() }), /BATCH_NOT_FOUND.*找不到这个台账/);
+    await assert.rejects(tools[8].execute({ batchId: randomUUID(), digest: 'a'.repeat(64) }), /BATCH_NOT_FOUND.*找不到这个台账/);
+    await assert.rejects(tools[9].execute({ batchId: randomUUID() }), /BATCH_NOT_FOUND.*找不到这个台账/);
+    const runs = JSON.parse(await tools[10].execute({}));
+    assert.deepEqual(runs.runs, []);
+    const hol = JSON.parse(await tools[11].execute({ year: 2026 }));
+    assert.ok(hol.holidays.length > 0);
+    const doctor = JSON.parse(await tools[12].execute({}));
+    assert.equal(doctor.ok, true);
   } finally { globalThis.fetch = originalFetch; }
   await rm(dir, { recursive: true, force: true });
-  console.log('5 worklog tools and 1 owner-only sidebar config route registered with the installed library');
+  console.log('13 tools and 1 owner-only sidebar config route registered with the installed library');
 } finally { hook.deregister(); }

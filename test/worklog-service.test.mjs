@@ -182,13 +182,13 @@ test('preview refuses account problems before any Jira call and freezes no batch
   assert.deepEqual((await readdir(dir)).filter((n) => n.includes('ledger')), []);
 });
 
-test('preview refuses non-owned targets and mismatched subtask assignees with per-row reasons', async (t) => {
+test('preview refuses mismatched subtask assignees for adds; another author\'s worklog may be deleted', async (t) => {
   const { dir, jira, service } = await rig(t);
   const error = await service.previewBatch({ rows: [
     { op: 'add', uf: 'uf1', issue: 'TEST-4', day: '2026-12-03', startTime: '09:00', seconds: 1800, comment: '非本人子任务' },
-    { op: 'adjust', uf: 'uf1', issue: 'TEST-2', worklogId: '3', seconds: 1800 }] }).then(() => null, (e) => e);
+    { op: 'delete', uf: 'uf1', issue: 'TEST-2', worklogId: '3' }] }).then(() => null, (e) => e);
   assert.ok(error instanceof WorklogError && error.code === 'PREFLIGHT_FAILED');
-  assert.deepEqual(reasonsOf(error), [[1, 'ASSIGNEE_MISMATCH'], [2, 'WORKLOG_NOT_OWNED']]);
+  assert.deepEqual(reasonsOf(error), [[1, 'ASSIGNEE_MISMATCH']]);
   assert.equal(jira.writes.length, 0);
   const { readdir } = await import('node:fs/promises');
   assert.deepEqual((await readdir(dir)).filter((n) => n.includes('ledger')), []);
@@ -326,12 +326,17 @@ test('Jira Data Center user keys: UF is the login name, while ownership, readbac
   assert.equal(receipt.status, 'completed');
   assert.deepEqual(receipt.rows.map((r) => r.state), ['verified', 'verified', 'verified']);
   assert.equal(jira.writes.length, 3, 'one write per frozen row');
-  // A worklog authored by someone else is still refused when ownership is checked against the Jira key.
-  const foreign = await service.previewBatch({ rows: [{ op: 'adjust', uf: 'uf1', issue: 'TEST-1', worklogId: '2', seconds: 1800 }] })
-    .then(() => null, (e) => e);
-  assert.ok(foreign instanceof WorklogError && foreign.code === 'PREFLIGHT_FAILED');
-  assert.deepEqual(reasonsOf(foreign), [[1, 'WORKLOG_NOT_OWNED']]);
-  assert.equal(jira.writes.length, 3, 'preview never writes');
+  // Adjusting another author's worklog is allowed; readback preserves the original Jira key, not the acting UF.
+  const foreign = await service.previewBatch({ rows: [{ op: 'adjust', uf: 'uf1', issue: 'TEST-1', worklogId: '2', seconds: 2700 }] });
+  assert.equal(foreign.rows[0].before.seconds, 1800);
+  assert.equal(foreign.rows[0].state, 'pending', 'a foreign author no longer blocks the adjust');
+  const foreignDone = await service.commitBatch({ batchId: foreign.batchId, digest: foreign.digest }, { approval, exec });
+  assert.equal(foreignDone.status, 'completed');
+  assert.equal(foreignDone.rows[0].state, 'verified');
+  const stored = jira.issues.get('TEST-1').worklogs.find((w) => w.id === '2');
+  assert.equal(stored.seconds, 2700);
+  assert.equal(stored.authorKey, 'uf2', 'the original author is preserved');
+  assert.equal(jira.writes.length, 4);
 });
 
 test('a concurrent second commit loses the claim and rows are only written after approval', async (t) => {

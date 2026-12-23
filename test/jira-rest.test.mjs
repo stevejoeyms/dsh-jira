@@ -4,7 +4,7 @@ import { createJiraRest, createJiraWorklogWriter, JiraRestError } from '../src/j
 
 const base = 'https://synthetic.invalid/jira';
 const prefix = base + '/rest/api/2';
-const issuePath = '/issue/TEST-1?fields=project,issuetype,assignee';
+const issuePath = '/issue/TEST-1?fields=project,issuetype,assignee,summary,status,resolution';
 const listPath = '/issue/1001/worklog';
 const singlePath = listPath + '/81';
 const started = '2026-11-23T09:00:00.000+0800';
@@ -14,7 +14,7 @@ const issue = { id: '1001', key: 'TEST-1', fields: { project: { key: 'TEST', nam
   assignee: me, description: 'ignored' } };
 const worklog = { id: '81', issueId: '1001', started, timeSpentSeconds: 3600,
   author: me, comment: '  合成 🧪\n', self: 'ignored', visibility: { value: 'ignored' } };
-const clean = { id: '81', issue: 'TEST-1', authorKey: me.key, started, seconds: 3600, comment: worklog.comment };
+const clean = { id: '81', issue: 'TEST-1', authorKey: me.key, authorName: 'fake', started, seconds: 3600, comment: worklog.comment };
 const json = (body, init) => Response.json(body, init);
 const error = (code) => (e) => e instanceof JiraRestError && e.code === code && e.message === code && !e.cause;
 const page = (startAt, maxResults, total, worklogs) => ({ startAt, maxResults, total, worklogs });
@@ -46,9 +46,9 @@ test('verified reader uses exact scoped REST v2 templates and returns projected 
   assert.deepEqual(await rest.myself(), { key: me.key });
   assert.deepEqual(await rest.scope('TEST'), { projectKey: 'TEST', browse: true });
   assert.deepEqual(await rest.issue('TEST-1'), { id: '1001', key: 'TEST-1', projectKey: 'TEST',
-    issueType: { id: '5', name: 'Sub-task', subtask: true }, assigneeKey: me.key });
+    issueType: { id: '5', name: 'Sub-task', subtask: true }, assigneeKey: me.key, summary: null, status: null, resolution: null });
   assert.deepEqual(await rest.getWorklog('TEST-1', '81'), clean);
-  assert.deepEqual(Object.keys(rest).sort(), ['getWorklog', 'issue', 'listWorklogs', 'myself', 'scope'].sort());
+  assert.deepEqual(Object.keys(rest).sort(), ['getWorklog', 'issue', 'issueFields', 'listWorklogs', 'myself', 'scope', 'search', 'transitions'].sort());
   assert.deepEqual(calls.map(({ url }) => url), ['/myself', '/myself', '/project/TEST',
     '/mypermissions?projectId=110&permissions=BROWSE_PROJECTS', '/myself', issuePath, '/myself', issuePath, singlePath]
     .map((path) => prefix + path));
@@ -289,7 +289,7 @@ test('timeout stops a pending grant from dispatching later; dispatched timeout i
   assert.equal(dispatched.calls.at(-1).signal.aborted, true);
 });
 
-test('post-dispatch errors are ambiguous; stale author and out-of-scope writes never dispatch', async () => {
+test('post-dispatch errors are ambiguous; out-of-scope and unchanged-duration writes never dispatch', async () => {
   for (const outcome of [() => { throw Error('lost connection'); },
     () => new Response(null, { status: 403 }), () => json({ ...worklog, comment: 'changed' }),
     () => json({ ...worklog, id: '82', timeSpentSeconds: 7200 })]) {
@@ -298,10 +298,11 @@ test('post-dispatch errors are ambiguous; stale author and out-of-scope writes n
     await assert.rejects(writer.adjustWorklog({ issue: 'TEST-1', id: '81', seconds: 7200 }), error('WRITE_OUTCOME_UNKNOWN'));
     assert.equal(calls.filter((c) => c.method !== 'GET').length, 1);
   }
-  const { calls, options } = rig((path) => path === singlePath ? json({ ...worklog, author: { key: 'other' } }) : undefined);
+  const { calls, options } = rig();
   const writer = createJiraWorklogWriter({ ...options, authorizeWrite: () => assert.fail('Unexpected authorization') });
   await assert.rejects(writer.adjustWorklog({ issue: 'OUT-1', id: '81', seconds: 7200 }), error('ISSUE_OUT_OF_SCOPE'));
   assert.equal(calls.length, 0);
-  await assert.rejects(writer.adjustWorklog({ issue: 'TEST-1', id: '81', seconds: 7200 }), error('INVALID_OLD_VALUE'));
+  // Ownership is relaxed: a foreign author no longer blocks adjust, but an unchanged duration is refused before dispatch.
+  await assert.rejects(writer.adjustWorklog({ issue: 'TEST-1', id: '81', seconds: 3600 }), error('INVALID_OLD_VALUE'));
   assert.ok(calls.every((c) => c.method === 'GET'));
 });
