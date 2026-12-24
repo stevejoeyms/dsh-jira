@@ -910,7 +910,10 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
         try {
           const target = await reader.issue(row.issue);
           if (target.id !== row.issueId) return { index, reason: 'ISSUE_CHANGED' };
-          const logs = row.op === 'delete' ? { rows: [] } : await reader.listWorklogs(row.issue);
+          // Every op needs the current list: a delete row shares this cache with
+          // add and adjust rows of the same issue, and their daily totals and
+          // duplicate verdicts are meaningless without it.
+          const logs = await reader.listWorklogs(row.issue);
           issues.set(key, { target, logs: logs.rows });
         } catch (error) { return { index, reason: mapReadError(error) }; }
       }
@@ -1312,6 +1315,11 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
       for (const issue of scoped.scope.issues) {
         if (!sources.has(issue.key)) sources.set(issue.key, { account, userKey: connection.userKey, reader, issue,
           epicKey: scoped.scope.epicOfKey(issue.key), relation: scoped.scope.relationOf(issue.key) });
+      }
+      // A typo in one epic key must not silently shrink the scope: report which
+      // selectors came back incomplete instead of presenting a smaller answer set.
+      for (const warn of scoped.errors ?? []) {
+        errors.push({ uf: account.uf, reason: warn.code, ...(warn.keys?.length ? { keys: warn.keys } : {}) });
       }
     }
     if (!sources.size) {

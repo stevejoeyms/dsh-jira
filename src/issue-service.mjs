@@ -504,6 +504,7 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     const { reader } = await readerFor(config, account);
 
     let keys;
+    let selectorWarnings = [];
     if (input.issue !== undefined) {
       if (!issueOK(input.issue)) throw new IssueError('INVALID_REQUEST');
       keys = [input.issue];
@@ -519,6 +520,9 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
         throw new IssueError(mapReadError(error));
       }
       keys = scoped.scope.issues.map((i) => i.key);
+      // A selector that only partly resolved must be visible on the frozen plan:
+      // otherwise a typo silently shrinks the set of issues that get transitioned.
+      selectorWarnings = (scoped.errors ?? []).map((e) => e.code);
       if (keys.length > MAX_ROWS) throw new IssueError('ROW_BUDGET');
     }
     for (const key of keys) if (!account.projects.includes(key.split('-')[0])) throw new IssueError('OUT_OF_SCOPE');
@@ -576,7 +580,7 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
         transitionId, transitionName, payload, resolution, state: 'pending' });
     }
     const batch = newBatch(rows, { instance: config.instance, configDigest: config.digest,
-      warnings: rows.some((r) => r.terminal) ? ['TRANSITION_TERMINAL'] : [] });
+      warnings: [...(rows.some((r) => r.terminal) ? ['TRANSITION_TERMINAL'] : []), ...selectorWarnings] });
     return freeze(batch, 'preview', null);
   }
 

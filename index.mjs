@@ -152,11 +152,14 @@ export function apply(ctx, config = {}) {
     name: 'jira_preview_worklogs',
     description: '校验草案并冻结一份待审批的 Jira 工时台账；不写入 Jira。rows 为 1–50 行：' +
       '新增 {"op":"add","uf":"账号","issue":"KEY-1","day":"YYYY-MM-DD","startTime?":"HH:MM","seconds":秒,"comment":"备注"}；' +
-      '原时长调整 {"op":"adjust","uf":"账号","issue":"KEY-1","worklogId":"ID","seconds":新秒数}。' +
+      '区间新增 {"op":"add","uf":"账号","issue":"KEY-1","start":"YYYY-MM-DD","end":"YYYY-MM-DD","seconds":秒,"actuals":{"YYYY-MM-DD":{"comment":"备注"}}}（按日历跳过休息日）；' +
+      '原时长调整 {"op":"adjust","uf":"账号","issue":"KEY-1","worklogId":"ID","seconds":新秒数}；' +
+      '删除 {"op":"delete","uf":"账号","issue":"KEY-1","worklogId":"ID"}（可恢复，见 jira_preview_restore）。' +
       '把返回的台账完整展示给用户；只有用户明确同意后才可调用 jira_commit_worklogs。',
     parameters: { rows: { type: 'array', required: true, items: { type: 'json' },
-      description: '1–50 行 add/adjust 工时操作；时长 1–28800 秒；时间为北京时间。' } },
-    output, execute: run(({ rows }) => service.previewBatch({ rows })),
+      description: '1–50 行 add/adjust/delete 工时操作；时长 1–28800 秒；时间为北京时间。' },
+      allowWeekdayFallback: { type: 'boolean', description: '区间补记的日期超出内置日历覆盖范围时，是否按周一至周五回退（默认拒绝）' } },
+    output, execute: run((args) => service.previewBatch(args)),
   }));
   ctx.tools.register(defineTool({
     name: 'jira_commit_worklogs',
@@ -214,9 +217,9 @@ export function apply(ctx, config = {}) {
   ctx.tools.register(defineTool({
     name: 'jira_preview_issue',
     description: '为工单类写操作生成待审批台账（不写入 Jira）：' +
-      'action=clone 克隆工单（uf, source, targetProject, fields?, parent?）；' +
-      'action=acc 修改验收清单（uf, issue, checklist:[{name,checked,isHeader?}]，只允许把非标题项从否改为是）；' +
-      'action=transition 流转状态（uf, issue, to?（状态或动作名，缺省按状态链推进）, resolution?, fields?）。' +
+      'action=clone 克隆工单（uf, source, targetProject, fields?, parent?, estimate?, count? 或 sources[]）；' +
+      'action=acc 修改验收清单（uf, issue 或 items:[{issue,checklist}]，checklist:[{name,checked,isHeader?}]，只允许把非标题项从否改为是）；' +
+      'action=transition 流转状态（uf, issue 或 issues[] 或 keys/epics/jql/project+status 范围, to?（状态或动作名，缺省按状态链推进）, useChain?, resolution?, fields?）。' +
       '把返回台账完整展示给用户，用户明确同意后才调用 jira_commit。',
     parameters: {
       action: { type: 'string', required: true, description: 'clone | acc | transition' },
@@ -224,8 +227,20 @@ export function apply(ctx, config = {}) {
       source: { type: 'string', description: 'clone：源工单键' },
       targetProject: { type: 'string', description: 'clone：目标项目键' },
       parent: { type: 'string', description: 'clone 子任务时的父工单' },
+      estimate: { type: 'string', description: 'clone：原始估时，无单位自动补 h' },
+      count: { type: 'number', description: 'clone：一次克隆 1–20 份（覆盖摘要时追加 (n) 后缀）' },
+      sources: { type: 'array', items: { type: 'json' }, description: 'clone：多个来源 {source,targetProject,fields?,parent?,estimate?}，每个来源一行台账' },
       issue: { type: 'string', description: 'acc/transition：工单键' },
+      issues: { type: 'array', items: { type: 'string' }, description: 'transition：多个工单键' },
+      keys: { type: 'string', description: 'transition：逗号分隔工单键范围' },
+      epics: { type: 'string', description: 'transition：逗号分隔 Epic 键（含子项）' },
+      jql: { type: 'string', description: 'transition：JQL 片段（限账号项目范围）' },
+      project: { type: 'string', description: 'transition：项目键（可配 status）' },
+      status: { type: 'string', description: 'transition：配合 project 的状态名' },
+      extraJql: { type: 'string', description: 'transition：附加 JQL（与 jql 取交集）' },
+      useChain: { type: 'boolean', description: 'transition：是否强制按配置状态链逐步推进（默认目标可达时直接流转）' },
       checklist: { type: 'array', items: { type: 'json' }, description: 'acc：完整验收清单' },
+      items: { type: 'array', items: { type: 'json' }, description: 'acc：多个工单 {issue,checklist}' },
       to: { type: 'string', description: 'transition：目标状态名或流转名' },
       resolution: { type: 'string', description: 'transition：解决结果（完成类状态默认 Done）' },
       fields: { type: 'json', description: 'clone/transition：附加字段' },
