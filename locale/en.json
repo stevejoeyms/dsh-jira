@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Jira Assistant",
+    "description": "Jira Assistant: account setup and rules in the left sidebar, plus a Jira worklog ledger that writes only after your own approval."
+  }
+}

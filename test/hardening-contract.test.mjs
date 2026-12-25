@@ -774,7 +774,7 @@ test('Property 4: every jira_* name in README, the rules tab and SKILL.md is a r
   const registered = new Set(r.tools.keys());
   assert.equal(registered.size, 10);
   assert.deepEqual([...registered].sort(), [...TOOLS].sort());
-  const sources = ['README.md', 'ui/client.js', 'skills/jira-assistant/SKILL.md'];
+  const sources = ['README.md', 'client.js', 'skills/jira-assistant/SKILL.md'];
   const pool = [];
   for (const file of sources) {
     const text = await readFile(join(root, ...file.split('/')), 'utf8');

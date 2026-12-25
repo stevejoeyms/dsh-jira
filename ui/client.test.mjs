@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 const snapshot = { configured: true, path: 'C:/cfg/jira.json', digest: 'a'.repeat(64), instance: 'https://jira-test.invalid',
   projects: ['DEMO', 'DEMO2'], accounts: [
     { uf: 'reader', enabled: true, projects: ['DEMO', 'DEMO2'], hasToken: true,

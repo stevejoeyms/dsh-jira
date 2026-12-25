@@ -956,7 +956,7 @@ test('verify: every call is a read-only GET to an allowed endpoint, across schem
 });
 
 // ─── 7. UI (hand-rolled React harness over the real Host endpoint) ────────────
-const clientSource = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
+const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 const TOOL_KEYS = ['jira_preview_worklogs', 'jira_commit', 'jira_receipt', 'jira_reconcile'];
 function endpointBackend(r) {
   return {

@@ -401,8 +401,8 @@ test('endpoint: a store failure after the configuration was replaced is reported
   assert.equal(await store.getToken(onDisk.accounts[0].credentialRef), TOKEN);
 });
 
-// ─── 3. Sidebar page (ui/client.js) ───────────────────────────────────────────
-const source = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
+// ─── 3. Sidebar page (client.js) ───────────────────────────────────────────
+const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 const snapshot = { configured: true, path: 'C:/cfg/jira.json', digest: 'a'.repeat(64), instance: 'https://jira-test.invalid',
   projects: ['DEMO', 'DEMO2'], accounts: [
     { uf: 'reader', enabled: true, projects: ['DEMO', 'DEMO2'], hasToken: true,

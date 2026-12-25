@@ -16,7 +16,9 @@
     "src/config-endpoint.mjs",
     "src/deployment-config.mjs",
     "src/deployment-settings.mjs",
-    "ui/client.js",
+    "client.js",
+    "locale/zh.json",
+    "locale/en.json",
     "src/account-store.mjs",
     "src/account-verify.mjs",
     "src/jira-rest.mjs",
@@ -47,7 +49,8 @@
   },
   "exports": {
     ".": "./index.mjs",
-    "./client": "./ui/client.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   }
 }
