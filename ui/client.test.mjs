@@ -11,7 +11,7 @@ const snapshot = { configured: true, path: 'C:/cfg/jira.json', digest: 'a'.repea
     { uf: 'writer-a', enabled: true, projects: ['DEMO'], hasToken: true, verification: null },
     { uf: 'writer-b', enabled: false, projects: ['DEMO2'], hasToken: false, verification: null }] };
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
-const TOOL_KEYS = ['jira_preview_worklogs', 'jira_commit_worklogs', 'jira_receipt', 'jira_reconcile_worklogs'];
+const TOOL_KEYS = ['jira_preview_worklogs', 'jira_commit', 'jira_receipt', 'jira_reconcile'];
 const SUBTITLE = '为同事快速维护jira任务和log，减轻维护台账工作。';
 
 function boot({ failFetch = false, data = snapshot } = {}) {

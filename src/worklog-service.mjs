@@ -289,40 +289,42 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
     const until = new Date(Date.UTC(Number(last.slice(0, 4)), Number(last.slice(5, 7)), 0)).toISOString().slice(0, 10);
     return { since, until };
   }
-  function globalJql(userKey, projects, since, until) {
+  // No project clause: the 8h/duplicate check covers every project the token can see.
+  function globalJql(userKey, since, until) {
     if (!TIME_OK.test(userKey)) throw new WorklogError('GLOBAL_CHECK_INCOMPLETE', { reason: 'INVALID_AUTHOR_KEY' });
-    return `project in (${projects.join(', ')}) AND worklogAuthor = "${userKey}" AND worklogDate >= "${since}" AND worklogDate <= "${until}"`;
+    return `worklogAuthor = "${userKey}" AND worklogDate >= "${since}" AND worklogDate <= "${until}"`;
   }
-  // Collect all of the author's worklogs across the account's allowed projects
-  // for the touched months. Completeness is mandatory: budgets stop the check.
-  async function collectGlobal(rest, userKey, projects, since, until) {
+  // Collect all of the author's worklogs across every visible project for the
+  // touched months, through the read-only aggregate path. Rows carry no summary or
+  // comment. Completeness is mandatory: any failure or budget stop fails closed.
+  async function collectGlobal(rest, userKey, since, until) {
     let result;
     try {
-      result = await rest.search(globalJql(userKey, projects, since, until), { fields: ['worklog'], maxResults: 50, maxTotal: 2000 });
-    } catch { throw new WorklogError('GLOBAL_CHECK_INCOMPLETE', { reason: 'SEARCH_INCOMPLETE' }); }
+      result = await rest.searchWorklogAggregate(globalJql(userKey, since, until), { maxResults: 50, maxTotal: 2000 });
+    } catch { throw new WorklogError('GLOBAL_CHECK_INCOMPLETE', { reason: 'AGGREGATE_INCOMPLETE' }); }
     const rows = [];
-    for (const issue of result.issues) {
-      let entries, total, embedded = false;
-      const wl = issue.fields?.worklog;
-      if (Array.isArray(wl)) { entries = wl; total = wl.length; embedded = true; }
-      else if (wl && typeof wl === 'object' && Array.isArray(wl.worklogs)) { entries = wl.worklogs; total = Number(wl.total ?? entries.length); embedded = true; }
-      if (!embedded || total > entries.length) {
-        try {
-          const full = await rest.listWorklogs(issue.key);
-          entries = full.rows.map((r) => ({ id: r.id, author: { key: r.authorKey, name: r.authorName ?? undefined }, started: r.started,
-            timeSpentSeconds: r.seconds, comment: r.comment }));
-        } catch { throw new WorklogError('GLOBAL_CHECK_INCOMPLETE', { reason: 'ISSUE_WORKLOGS_INCOMPLETE' }); }
-      }
-      for (const entry of entries) {
-        if (!entry || typeof entry !== 'object') continue;
-        if ((entry.author?.key ?? '') !== userKey && (entry.author?.name ?? '').toLowerCase() !== userKey.toLowerCase()) continue;
-        const day = dayOfStarted(entry.started);
-        if (day < since || day > until) continue;
-        rows.push({ id: String(entry.id), issue: issue.key, seconds: entry.timeSpentSeconds, comment: entry.comment ?? '', day,
-          startTime: clockOfStarted(entry.started) });
-      }
+    for (const entry of result.worklogs) {
+      if (entry.authorKey !== userKey && entry.authorKey.toLowerCase() !== userKey.toLowerCase()) continue;
+      const day = dayOfStarted(entry.started);
+      if (day < since || day > until) continue;
+      rows.push({ issue: entry.issueKey, seconds: entry.seconds, comment: '', day, startTime: clockOfStarted(entry.started) });
     }
     return rows;
+  }
+  // Issue keys whose worklogs are already loaded in full (any account); their rows
+  // already reach the day map by real id.
+  const loadedIssueKeys = (issues) => new Set([...issues.keys()].map((k) => k.slice(k.indexOf('|') + 1)));
+  // Merge global rows into the author's day maps. Rows of fully loaded target issues are
+  // skipped to avoid double counting; the rest get synthetic ids. Duplicate signatures
+  // include the issue key, so those rows only count toward the daily limit.
+  function mergeGlobal(dayMapOf, rows, loaded, withClock) {
+    let n = 0;
+    for (const row of rows) {
+      if (loaded.has(row.issue)) continue;
+      const id = `g:${row.issue}:${n++}`;
+      dayMapOf(row.day).set(id, { id, issue: row.issue, seconds: row.seconds, comment: row.comment,
+        ...(withClock ? { startTime: row.startTime } : {}) });
+    }
   }
   function ownershipCheck(profiles, row, target, userKey) {
     if (row.op !== 'add' || !profiles.configured) return null;
@@ -467,15 +469,12 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
         const globalReader = createJiraRest({ baseUrl: config.instance, authorization, transport, projects: account.projects,
           expectedUserKey: userKey, limits: { maxRows: 2000, maxPages: 40, maxTotalBytes: 8 * 1024 * 1024 } });
         let global;
-        try { global = await collectGlobal(globalReader, authorKey, account.projects, since, until); }
+        try { global = await collectGlobal(globalReader, authorKey, since, until); }
         catch {
           const first = parsed.find((r) => r.uf === uf);
           throw new WorklogError('PREFLIGHT_FAILED', { rows: [{ row: first?.n ?? 1, reason: 'GLOBAL_CHECK_INCOMPLETE' }] });
         }
-        for (const row of global) {
-          const map = dayMap(authorKey, row.day);
-          if (!map.has(row.id)) map.set(row.id, { id: row.id, issue: row.issue, seconds: row.seconds, comment: row.comment, startTime: row.startTime });
-        }
+        mergeGlobal((day) => dayMap(authorKey, day), global, loadedIssueKeys(issues), true);
       }
     }
     const frozen = [];
@@ -626,7 +625,10 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
       rows: batch.rows.map(frozenShape) });
   }
 
-  function approvalText(batch) {
+  // The approval text is display-only: it is built from the frozen batch plus one boolean
+  // and is not an input of frozenDigest, so the scope line cannot disturb digest checks.
+  // It never carries issue summaries or comments (and the batch holds no external ones).
+  function approvalText(batch, { globalAll = false } = {}) {
     const counts = { add: 0, adjust: 0, delete: 0, clone: 0, acc: 0, transition: 0 };
     for (const r of batch.rows) counts[r.op] = (counts[r.op] ?? 0) + 1;
     const ufs = [...new Set(batch.rows.map((r) => r.uf))].join('、');
@@ -642,8 +644,10 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
     const authors = [...new Set(touched.map((r) => r.before.authorKey))];
     const authorNote = authors.length ? `；目标工时作者 ${authors.join('、')}` : '';
     const authorEn = authors.length ? `; target worklog author(s) ${authors.join(', ')}` : '';
-    const zh = `${head}；首末行 ${range}${authorNote}。批准后仅提交此版本，${until} 前有效。`;
-    const en = `Approve Jira ledger ${batch.id.slice(0, 8)}: ${batch.rows.length} row(s) (${parts.join(', ')}) for ${ufs}, digest ${batch.digest.slice(0, 12)} (${range})${authorEn}. Only this frozen version is written, until ${until}.`;
+    const scopeZh = globalAll ? '；8 小时与重复校验范围：当前令牌可见的全部项目' : '';
+    const scopeEn = globalAll ? '; 8-hour and duplicate check scope: all projects visible to the current token' : '';
+    const zh = `${head}${scopeZh}；首末行 ${range}${authorNote}。批准后仅提交此版本，${until} 前有效。`;
+    const en = `Approve Jira ledger ${batch.id.slice(0, 8)}: ${batch.rows.length} row(s) (${parts.join(', ')}) for ${ufs}, digest ${batch.digest.slice(0, 12)} (${range})${authorEn}${scopeEn}. Only this frozen version is written, until ${until}.`;
     return {
       reason: zh,
       displayReason: {
@@ -655,7 +659,7 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
   }
 
   // ── Commit: native DSH approval, then row-by-row write + readback ──────────
-  async function commitBatch(input, { approval, exec } = {}) {
+  async function commitBatch(input, { approval, exec, toolName = 'jira_commit' } = {}) {
     if (!exactKeys(input, ['batchId', 'digest']) || typeof input.batchId !== 'string' || !BATCH_ID.test(input.batchId) ||
         typeof input.digest !== 'string' || !DIGEST.test(input.digest)) throw new WorklogError('INVALID_REQUEST');
     const { record, batch } = loadBatch(input.batchId);
@@ -666,13 +670,15 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
     const config = await loadConfig();
     if (config.digest !== batch.configDigest) { writeBatch(batch, 'stale', 'config-changed'); throw new WorklogError('CONFIG_CHANGED'); }
     if (frozenDigest(batch) !== record.digest) throw new WorklogError('BATCH_CORRUPT');
+    // Read before claiming so an unreadable profile leaves the batch in 'preview'.
+    const globalAll = (await loadProfilesSafe()).globalMonthlyCheck();
     if (!claim(batch.id, 'preview', 'approving')) throw new WorklogError('BATCH_NOT_PENDING');
 
-    const request = approvalText(batch);
+    const request = approvalText(batch, { globalAll });
     let outcome = 'unavailable';
     if (typeof approval?.request === 'function' && exec?.agent !== undefined) {
       try {
-        const answer = await approval.request({ agent: exec.agent, toolName: 'jira_commit_worklogs',
+        const answer = await approval.request({ agent: exec.agent, toolName,
           ...(exec.callId !== undefined ? { callId: exec.callId } : {}), ...request,
           ...(exec.signal !== undefined ? { signal: exec.signal } : {}) });
         outcome = ['allowed-once', 'rejected', 'cancelled', 'unavailable'].includes(answer) ? answer : 'unavailable';
@@ -956,12 +962,9 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
         const globalReader = createJiraRest({ baseUrl: batch.instance, authorization, transport, projects: account.projects,
           expectedUserKey: userKey, limits: { maxRows: 2000, maxPages: 40, maxTotalBytes: 8 * 1024 * 1024 } });
         let global;
-        try { global = await collectGlobal(globalReader, authorKey, account.projects, since, until); }
+        try { global = await collectGlobal(globalReader, authorKey, since, until); }
         catch { return { index: pending.find((p) => p.row.uf === uf)?.index ?? first, reason: 'GLOBAL_CHECK_INCOMPLETE' }; }
-        for (const row of global) {
-          const map = dayMap(authorKey, row.day);
-          if (!map.has(row.id)) map.set(row.id, { id: row.id, issue: row.issue, seconds: row.seconds, comment: row.comment });
-        }
+        mergeGlobal((day) => dayMap(authorKey, day), global, loadedIssueKeys(issues), false);
       }
     }
 
@@ -1279,6 +1282,16 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
     const hasSelector = [input.keys, input.epics, input.jql, input.project].some((v) =>
       Array.isArray(v) ? v.length > 0 : typeof v === 'string' && v.trim().length > 0);
     if (!hasSelector) throw new WorklogError('SELECTOR_REQUIRED');
+    // Single issue key and nothing else selecting or exporting: answer with the issue view.
+    const list = (v) => (Array.isArray(v) ? v : typeof v === 'string' ? v.split(',') : []).map((x) => String(x).trim()).filter(Boolean);
+    const isBlank = (v) => (Array.isArray(v) ? v.length === 0 : v === undefined || v === null || (typeof v === 'string' && v.trim() === ''));
+    const singleKeys = list(input.keys);
+    // uf/author filters also keep the normal path: the issue view cannot apply them and must not drop them silently.
+    if (singleKeys.length === 1 && [input.epics, input.jql, input.project, input.extraJql].every(isBlank) &&
+        input.export === undefined && input.uf === undefined && input.author === undefined && by === 'entry') {
+      return { mode: 'issue', ...(await queryIssue({ issue: singleKeys[0],
+        ...(input.from !== undefined ? { from: input.from } : {}), ...(input.to !== undefined ? { to: input.to } : {}) })) };
+    }
     const config = await loadConfig();
     const profiles = await loadProfilesSafe();
     const epicLinkField = profiles.epicLinkField();
@@ -1433,10 +1446,24 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
     let config;
     try { config = await loadConfig(); checks.push({ name: 'config', ok: true }); }
     catch { checks.push({ name: 'config', ok: false, detail: 'CONFIG_UNREADABLE' }); return { ok: false, checks }; }
-    try { await loadProfilesSafe(); checks.push({ name: 'profiles', ok: true }); }
-    catch { checks.push({ name: 'profiles', ok: false, detail: 'PROFILE_INVALID' }); }
+    try {
+      const profiles = await loadProfiles(profilePath);
+      if (!profiles.configured) checks.push({ name: 'profiles', ok: false, detail: 'PROFILE_NOT_CONFIGURED', path: profilePath });
+      else checks.push({ name: 'profiles', ok: true, path: profilePath, projects: profiles.projectKeys.map((key) => ({ key,
+        clone: profiles.cloneCopyFields(key).length > 0, acc: profiles.accField(key) !== null, statusChain: profiles.statusChain(key).length > 0 })) });
+    } catch (error) {
+      const code = typeof error?.code === 'string' && error.code.startsWith('PROFILE_') ? error.code : 'PROFILE_INVALID';
+      checks.push({ name: 'profiles', ok: false, detail: code, path: profilePath });
+    }
     const calendar = await loadCalendarSafe();
-    checks.push({ name: 'calendar', ok: calendar.source !== 'unavailable', ...(calendar.source === 'unavailable' ? { detail: 'CALENDAR_UNAVAILABLE' } : { coverage: calendar.coverageText() }) });
+    const calendarCheck = { name: 'calendar', ok: calendar.source !== 'unavailable', ...(calendar.source === 'unavailable' ? { detail: 'CALENDAR_UNAVAILABLE' } : { coverage: calendar.coverageText() }) };
+    if (calendar.coverage) {
+      // Whole business days (Asia/Shanghai) from today to the end of coverage; a warning never changes `ok`.
+      const today = new Date(now() + OFFSET_MS).toISOString().slice(0, 10);
+      const daysLeft = Math.round((Date.parse(calendar.coverage.to + 'T00:00:00Z') - Date.parse(today + 'T00:00:00Z')) / 86_400_000);
+      if (daysLeft < 60) { calendarCheck.warning = 'CALENDAR_EXPIRING'; calendarCheck.coverageTo = calendar.coverage.to; }
+    }
+    checks.push(calendarCheck);
     try { getDb(); checks.push({ name: 'ledger', ok: true }); }
     catch { checks.push({ name: 'ledger', ok: false, detail: 'LEDGER_UNAVAILABLE' }); }
     for (const account of config.accounts) {

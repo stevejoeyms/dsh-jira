@@ -25,7 +25,10 @@ export function parseCalendar(text) {
   let raw;
   try { raw = JSON.parse(text); } catch { fail('CALENDAR_INVALID'); }
   if (!isObject(raw) || raw.version !== 1 || !isObject(raw.coverage) || !validDay(raw.coverage.from) || !validDay(raw.coverage.to) ||
-      raw.coverage.from > raw.coverage.to || !isObject(raw.years) || typeof raw.source !== 'string') fail('CALENDAR_INVALID');
+      raw.coverage.from > raw.coverage.to || !isObject(raw.years) ||
+      !(typeof raw.source === 'string' || (isObject(raw.source) && typeof raw.source.package === 'string'))) fail('CALENDAR_INVALID');
+  // `source` is either a plain label or the generator's { package, version, generatedAt } record.
+  const source = typeof raw.source === 'string' ? raw.source : raw.source.package;
   const holidays = new Map();
   const workdays = new Map();
   for (const [year, entry] of Object.entries(raw.years)) {
@@ -42,7 +45,7 @@ export function parseCalendar(text) {
   const coverage = { from: raw.coverage.from, to: raw.coverage.to };
   const inCoverage = (day) => day >= coverage.from && day <= coverage.to;
   return Object.freeze({
-    source: raw.source,
+    source,
     coverage,
     years: Object.keys(raw.years).sort(),
     covers: (day) => validDay(day) && inCoverage(day),

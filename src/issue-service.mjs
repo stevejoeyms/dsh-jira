@@ -29,6 +29,7 @@ const PAT = /^[\x21-\x7E]{1,8192}$/;
 const ISSUE_OK = /^[A-Z][A-Z0-9_]{0,31}-[1-9][0-9]{0,15}$/;
 const PROJECT_OK = /^[A-Z][A-Z0-9_]{0,31}$/;
 const FIELD_OK = /^(?:customfield_[1-9][0-9]{0,9}|[a-z][a-zA-Z0-9_]{0,63})$/;
+const RAW_FIELD = /^customfield_[1-9][0-9]{0,9}$/;
 const TERMINAL = new Set(['resolved', 'closed', 'done']);
 const ACCEPTANCE_TYPES = new Set(['story', 'task']);
 const NEVER_COPY = new Set(['key', 'id', 'self', 'status', 'resolution', 'resolutiondate', 'created', 'updated', 'creator', 'reporter',
@@ -98,6 +99,7 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     try { return await loadProfiles(profilePath); }
     catch { throw new IssueError('PROFILE_INVALID'); }
   }
+  const profileRequired = () => new IssueError('PROFILE_REQUIRED', { path: profilePath, example: 'jira-assistant.profiles.example.json' });
   async function tokenFor(account) {
     try { return await store.getToken(account.credentialRef); }
     catch { throw new IssueError('SECRETS_UNAVAILABLE'); }
@@ -258,6 +260,15 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     if (name === 'components') return (Array.isArray(value) ? value : [value]).map((x) => (isObject(x) ? { name: x.name ?? x.value } : { name: String(x) }));
     if (name === 'priority') return isObject(value) ? (value.id !== undefined ? { id: String(value.id) } : { name: value.name }) : (/^\d+$/.test(String(value)) ? { id: String(value) } : { name: String(value) });
     if (name === 'labels') return (Array.isArray(value) ? value : [value]).map(String);
+    if (name === 'fixVersions') {
+      const ids = (Array.isArray(value) ? value : [value]).map((v) => (isObject(v) ? v.id : v)).filter((id) => id !== undefined && id !== null);
+      return ids.length ? ids.map((id) => ({ id: String(id) })) : undefined;
+    }
+    if (RAW_FIELD.test(name)) {
+      // Raw customfield passthrough: {id, value} collapses to {id}.
+      const one = (x) => (isObject(x) && x.id !== undefined ? { id: String(x.id) } : x);
+      return Array.isArray(value) ? value.map(one) : one(value);
+    }
     if (name === 'issuetype') return isObject(value) ? (value.id !== undefined ? { id: String(value.id) } : { name: value.name }) : { name: String(value) };
     if (name === 'timetracking') {
       const est = isObject(value) ? value.originalEstimate : value;
@@ -289,7 +300,7 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
       specs = Array.from({ length: count }, (_, i) => ({ ...base, copyIndex: i + 1, copyCount: count }));
     }
     const profiles = await loadProfilesSafe();
-    if (!profiles.configured) throw new IssueError('PROFILE_REQUIRED');
+    if (!profiles.configured) throw profileRequired();
     const config = await loadConfig();
     const account = accountFor(config, input.uf);
     for (const s of specs) {
@@ -299,10 +310,14 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     const { reader } = await readerFor(config, account);
     const globalCustomIds = new Set();
     const addLogicalId = (name) => { if (profiles.isLogical(name)) { const id = profiles.fieldId(name); if (id) globalCustomIds.add(id); } };
+    const mapName = (x) => profiles.logicalOf(x) ?? x;
     for (const spec of specs) {
       const p = spec.targetProject;
       const copy = (profiles.cloneCopyFields(p).length ? profiles.cloneCopyFields(p) : DEFAULT_COPY);
-      for (const f of copy) addLogicalId(f);
+      for (const f of copy) {
+        addLogicalId(mapName(f));
+        if (RAW_FIELD.test(f) || f === 'fixVersions') globalCustomIds.add(f);
+      }
       for (const f of profiles.requiredFields(p) ?? []) addLogicalId(f);
       for (const k of Object.keys(spec.fields ?? {})) addLogicalId(k);
     }
@@ -323,8 +338,9 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
       const project = spec.targetProject;
       const source = await fetchSource(spec.source);
       const f = source.fields;
+      const dropped = new Set(profiles.cloneDropFields(project).flatMap((x) => [x, mapName(x)]));
       const copy = (profiles.cloneCopyFields(project).length ? profiles.cloneCopyFields(project) : DEFAULT_COPY)
-        .filter((x) => !NEVER_COPY.has(x) && !profiles.cloneDropFields(project).includes(x));
+        .map(mapName).filter((x) => !NEVER_COPY.has(x) && !dropped.has(x));
       const payload = { project: { key: project }, issuetype: { id: String(f.issuetype?.id ?? '') } };
       if (!payload.issuetype.id) throw new IssueError('SOURCE_INCOMPLETE');
       const setField = (name, value) => {
@@ -429,7 +445,7 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
       items = [{ issue: input.issue, checklist: validateChecklist(input.checklist) }];
     }
     const profiles = await loadProfilesSafe();
-    if (!profiles.configured) throw new IssueError('PROFILE_REQUIRED');
+    if (!profiles.configured) throw profileRequired();
     const config = await loadConfig();
     const account = accountFor(config, input.uf);
     const { reader } = await readerFor(config, account);
@@ -750,8 +766,16 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
   }
   async function readbackRow(writer, row, entry) {
     if (row.op === 'clone') {
-      const check = await writer.issueFields(row.createdKey, ['project', 'issuetype', 'summary']);
+      const wantVersions = row.payload.fixVersions !== undefined;
+      const check = await writer.issueFields(row.createdKey, ['project', 'issuetype', 'summary', ...(wantVersions ? ['fixVersions'] : [])]);
       const fields = check.fields;
+      if (wantVersions) {
+        // Compare the set of version ids; order and display names do not matter.
+        const idSet = (list) => new Set((Array.isArray(list) ? list : []).map((v) => String(isObject(v) ? v.id : v)));
+        const want = idSet(row.payload.fixVersions);
+        const got = idSet(fields.fixVersions);
+        if (want.size !== got.size || ![...want].every((id) => got.has(id))) throw new IssueError('READBACK_MISMATCH');
+      }
       if (fields.project?.key !== row.targetProject) throw new IssueError('READBACK_MISMATCH');
       if (String(fields.issuetype?.id ?? '') !== String(row.payload.issuetype?.id ?? '')) throw new IssueError('READBACK_MISMATCH');
       if (row.payload.summary !== undefined && fields.summary !== row.payload.summary) throw new IssueError('READBACK_MISMATCH');

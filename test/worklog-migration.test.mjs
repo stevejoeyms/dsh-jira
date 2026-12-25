@@ -234,7 +234,8 @@ test('without a profile the batch-scope warning stays, so legacy behavior is unc
 test('queryWorklogs reads by selector, filters, groups and exports guarded CSV', async (t) => {
   const { jira, service, exportsDir } = await rig(t);
   jira.addWorklog(jira.issues.get('TEST-1'), { id: 7, authorKey: 'uf1', day: '2026-12-03', clock: '09:00', seconds: 900, comment: '=cmd()' });
-  const flat = await service.queryWorklogs({ keys: 'TEST-1', by: 'entry', full: true });
+  // A lone key with by=entry is answered by the issue view (covered in hardening-contract); two keys exercise the entry list.
+  const flat = await service.queryWorklogs({ keys: 'TEST-1,TEST-2', by: 'entry', full: true });
   assert.equal(flat.count, 3);
   assert.equal(flat.totalSeconds, 3600 + 1800 + 900);
   assert.ok(flat.rows.some((r) => r.comment === '=cmd()'));
@@ -250,7 +251,7 @@ test('queryWorklogs reads by selector, filters, groups and exports guarded CSV',
   assert.equal(both.issues[0].issue, 'TEST-2');
   assert.equal(both.issues[0].worklogs.length, 0);
   assert.equal(both.totalHours, 1.75);
-  const ranged = await service.queryWorklogs({ keys: 'TEST-1', from: '2026-12-02', to: '2026-12-02' });
+  const ranged = await service.queryWorklogs({ keys: 'TEST-1,TEST-2', from: '2026-12-02', to: '2026-12-02' });
   assert.equal(ranged.count, 1);
   const exported = await service.queryWorklogs({ keys: 'TEST-1', export: 'csv' });
   assert.equal(exported.export.format, 'csv');
@@ -259,7 +260,7 @@ test('queryWorklogs reads by selector, filters, groups and exports guarded CSV',
   assert.match(text, /^issue,project,worklogId/m);
   assert.match(text, /'=cmd\(\)/);
   assert.equal(jira.writes.length, 0);
-  await assert.rejects(service.queryWorklogs({ keys: 'NOPE-1' }), reasonOf('SELECTOR_EMPTY'));
+  await assert.rejects(service.queryWorklogs({ keys: 'NOPE-1', by: 'issue' }), reasonOf('SELECTOR_EMPTY'));
   await assert.rejects(service.queryWorklogs({}), reasonOf('SELECTOR_REQUIRED'));
 });
 
@@ -332,7 +333,9 @@ test('runs, holidays and doctor report local state without contacting Jira', asy
   assert.ok(hol.workdays.some((d) => d.day === '2026-10-10'));
   const readsBefore = jira.writes.length;
   const doc = await service.doctor({});
-  assert.equal(doc.ok, true);
+  // This rig writes no profiles file, so the doctor is not ok and says why.
+  assert.equal(doc.ok, false);
+  assert.equal(doc.checks.find((c) => c.name === 'profiles')?.detail, 'PROFILE_NOT_CONFIGURED');
   assert.ok(doc.checks.some((c) => c.name === 'config' && c.ok));
   assert.ok(doc.checks.some((c) => c.name === 'calendar' && c.ok));
   assert.equal(jira.writes.length, readsBefore);

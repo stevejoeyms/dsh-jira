@@ -119,7 +119,8 @@ async function rig(t) {
   jira.addWorklog(story, { id: 2, authorKey: 'uf1', display: '员工一', day: '2026-10-09', clock: '20:00', seconds: 7200, comment: '节后' });
   jira.addWorklog(sub, { id: 3, authorKey: 'uf2', display: '员工二', day: '2026-10-09', clock: '20:00', seconds: 14400, comment: '' });
   const store = { getToken: async (ref) => (ref === REF ? TOKEN : null) };
-  const service = createWorklogService({ configPath, store, dbPath: ':memory:', transport: jira.transport, exportsDir });
+  const service = createWorklogService({ configPath, store, dbPath: ':memory:', transport: jira.transport, exportsDir,
+    profilePath: join(dir, 'no-profiles.json') });
   t.after(() => service.close());
   return { service, exportsDir, epic, story, sub };
 }

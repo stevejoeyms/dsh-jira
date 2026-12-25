@@ -119,9 +119,19 @@ test('calendar covers bundled years, honors holidays and compensatory workdays, 
   assert.ok(cal.holidayName('2026-10-01').length > 0);
   assert.ok(cal.workdayName('2026-10-10').length > 0);
   assert.equal(cal.holidayName('2026-10-12'), '');
-  assert.throws(() => cal.isWorkday('2027-01-04'), calendarError('CALENDAR_COVERAGE_MISSING'));
-  assert.equal(cal.isWorkday('2027-01-04', { allowWeekdayFallback: true }), true);
-  assert.equal(cal.isWorkday('2027-01-02', { allowWeekdayFallback: true }), false);
+  // 2027 is bundled (coverage ends 2027-12-31).
+  assert.equal(cal.covers('2027-12-31'), true);
+  assert.equal(cal.isWorkday('2027-01-01'), false);
+  assert.ok(cal.holidayName('2027-01-01').length > 0);
+  assert.equal(cal.isWorkday('2027-10-01'), false);
+  assert.ok(cal.holidayName('2027-10-01').length > 0);
+  assert.equal(cal.isWorkday('2027-03-10'), true);
+  assert.equal(cal.isWorkday('2027-02-14'), true);
+  // Out of coverage: first Monday after the coverage end.
+  assert.equal(cal.covers('2028-01-03'), false);
+  assert.throws(() => cal.isWorkday('2028-01-03'), calendarError('CALENDAR_COVERAGE_MISSING'));
+  assert.equal(cal.isWorkday('2028-01-03', { allowWeekdayFallback: true }), true);
+  assert.equal(cal.isWorkday('2028-01-01', { allowWeekdayFallback: true }), false);
   assert.throws(() => cal.isWorkday('2026-02-30'), calendarError('INVALID_DAY'));
   await assert.rejects(loadCalendar(join(tmpdir(), 'definitely-missing-calendar.json')), calendarError('CALENDAR_UNAVAILABLE'));
 });

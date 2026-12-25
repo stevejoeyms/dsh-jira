@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useState, useEffect } = require('react');
     const PANEL_ID = 'jira-assistant';
     const ENDPOINT = '/jira-assistant/config';
-    const TOOL_KEYS = ['jira_preview_worklogs', 'jira_commit_worklogs', 'jira_receipt', 'jira_reconcile_worklogs'];
+    const TOOL_KEYS = ['jira_preview_worklogs', 'jira_commit', 'jira_receipt', 'jira_reconcile'];
     const UF_OK = /^[A-Za-z0-9_-]{1,64}$/;
     const PROJECT_OK = /^[A-Z][A-Z0-9]{0,31}$/;
     const INSTANCE_HINT = '请输入 Jira 的 HTTPS 基础地址，可带部署路径，例如 https://portal.corp.com/jira。';

@@ -1,8 +1,8 @@
 {
   "version": 1,
   "custom_fields": {
-    "acc": "customfield_10001",
-    "story_points": "customfield_10002",
+    "acceptance_criteria_checklist": "customfield_10001",
+    "story_points": "customfield_90002",
     "team": "customfield_10003"
   },
   "field_types": {
@@ -12,10 +12,9 @@
   "field_mappings": {},
   "projects": {
     "DEMO": {
-      "clone": { "copy_fields": ["summary", "description", "story_points", "team"], "drop_fields": [] },
+      "clone": { "copy_fields": ["summary", "description", "story_points", "team", "customfield_90004", "fixVersions"], "drop_fields": [] },
       "workflow": { "status_chain": ["Open", "In Progress", "Resolved", "Closed"] },
       "worklog": { "default_time_range": ["20:00", "21:59"], "timezone": "+0800" },
-      "acc_field": "customfield_10001",
       "required_fields": ["summary", "story_points"],
       "ownership": { "mode": "off", "roles": {}, "epic_allowlist": {} }
     }

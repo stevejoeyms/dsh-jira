@@ -1,6 +1,6 @@
 {
   "name": "dsh-jira-assistant",
-  "version": "0.1.0-preview.19",
+  "version": "0.1.0-preview.21",
   "displayName": "Jira 助手",
   "description": "Jira 助手：左侧栏账号配置与规则说明，以及需本人审批的 Jira 工时台账（查询、预览、写入、回执与对账）",
   "type": "module",
@@ -27,7 +27,8 @@
     "src/issue-service.mjs",
     "data/cn-holidays.json",
     "jira-assistant.profiles.example.json",
-    "src/xlsx.mjs"
+    "src/xlsx.mjs",
+    "skills/jira-assistant/SKILL.md"
   ],
   "engines": {
     "node": ">=22.20.0",

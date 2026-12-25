@@ -232,6 +232,74 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
     const required = names.filter((k) => screen[k]?.required === true);
     return { id: tr.id, name: tr.name, toName: tr.to.name, fields: names, required };
   }
+  // Shared offset-paginated JQL search loop. `scoped` enforces the Allowed_Projects
+  // assertion; only the read-only worklog aggregate passes scoped:false.
+  async function paginate(op, jql, fields, { maxResults, maxTotal, scoped }) {
+    const out = [];
+    const seen = new Set();
+    let total;
+    for (let page = 0; page < cap.maxPages; page++) {
+      const start = out.length;
+      const size = Math.min(maxResults, cap.pageSize, cap.maxRows - start);
+      need(size >= 1, 'ROW_BUDGET');
+      const query = '/search?jql=' + encodeURIComponent(jql) + '&startAt=' + start + '&maxResults=' + size +
+        '&validateQuery=false' + (fields.length ? '&fields=' + encodeURIComponent(fields.join(',')) : '');
+      const data = await request(op, query);
+      need(dict(data) && int(data.startAt, 0, Number.MAX_SAFE_INTEGER) && int(data.maxResults, 1, Number.MAX_SAFE_INTEGER) &&
+        int(data.total, 0, Number.MAX_SAFE_INTEGER) && Array.isArray(data.issues), 'INVALID_RESPONSE');
+      need(data.total <= maxTotal, 'ROW_BUDGET');
+      total ??= data.total;
+      need(data.total === total && data.startAt === start, 'INCOMPLETE_PAGINATION');
+      const count = Math.min(data.maxResults, total - start);
+      need(data.issues.length === count, 'INCOMPLETE_PAGINATION');
+      for (const raw of data.issues) {
+        need(dict(raw) && issueOK(raw.key) && idOK(raw.id) && dict(raw.fields), 'INVALID_RESPONSE');
+        if (scoped) need(scopeKeys.has(raw.key.split('-')[0]), 'ISSUE_OUT_OF_SCOPE');
+        need(!seen.has(raw.key), 'INCOMPLETE_PAGINATION');
+        seen.add(raw.key);
+        out.push({ key: raw.key, id: raw.id, fields: raw.fields });
+      }
+      if (out.length === total) return { total, issues: out };
+      need(data.issues.length > 0, 'INCOMPLETE_PAGINATION');
+    }
+    fail('PAGE_BUDGET');
+  }
+  // Strict read of one issue's complete worklog list (no scope assertion; the caller
+  // decides). Used by listWorklogs and by the read-only aggregate.
+  async function worklogPages(op, target, display = false) {
+    const rows = [];
+    const ids = new Set();
+    let total;
+    for (let page = 0; page < cap.maxPages; page++) {
+      const start = rows.length;
+      const size = Math.min(cap.pageSize, cap.maxRows - start);
+      const data = await request(op, worklogsPath(target) + '?startAt=' + start + '&maxResults=' + size);
+      need(int(data.total, 0, Number.MAX_SAFE_INTEGER), 'INCOMPLETE_PAGINATION');
+      need(data.total <= cap.maxRows, 'ROW_BUDGET');
+      total ??= data.total;
+      const count = Math.min(data.maxResults, total - start);
+      // Some Jira Data Center builds ignore startAt/maxResults and return the
+      // complete collection in one response (with startAt=0 and maxResults=total).
+      // Accept that shape only when the first response itself contains every row;
+      // any other page still has to honor the requested offset and page size.
+      const wholeCollection = start === 0 && data.startAt === 0 &&
+        int(data.maxResults, 1, Number.MAX_SAFE_INTEGER) &&
+        Array.isArray(data.worklogs) && data.worklogs.length === total;
+      need(data.total === total && Array.isArray(data.worklogs) &&
+        (wholeCollection || (data.startAt === start && int(data.maxResults, 1, size) &&
+          data.worklogs.length === count)) &&
+        (!Object.hasOwn(data, 'isLast') || data.isLast === (wholeCollection || start + count === total)),
+      'INCOMPLETE_PAGINATION');
+      for (const raw of data.worklogs) {
+        const row = normalizeWorklog(raw, target, undefined, display);
+        need(!ids.has(row.id), 'INCOMPLETE_PAGINATION');
+        ids.add(row.id);
+        rows.push(row);
+      }
+      if (rows.length === total) return rows;
+    }
+    fail('PAGE_BUDGET');
+  }
   const reader = {
     myself: () => run(identity),
     async scope(projectKey) {
@@ -266,34 +334,8 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
       need(int(maxResults, 1, cap.pageSize) && int(maxTotal, 1, 5000), 'INVALID_LIMITS');
       return run(async (op) => {
         await identity(op);
-        const out = [];
-        const seen = new Set();
-        let total;
-        for (let page = 0; page < cap.maxPages; page++) {
-          const start = out.length;
-          const size = Math.min(maxResults, cap.pageSize, cap.maxRows - start);
-          need(size >= 1, 'ROW_BUDGET');
-          const query = '/search?jql=' + encodeURIComponent(jql) + '&startAt=' + start + '&maxResults=' + size +
-            '&validateQuery=false' + (fields.length ? '&fields=' + encodeURIComponent(fields.join(',')) : '');
-          const data = await request(op, query);
-          need(dict(data) && int(data.startAt, 0, Number.MAX_SAFE_INTEGER) && int(data.maxResults, 1, Number.MAX_SAFE_INTEGER) &&
-            int(data.total, 0, Number.MAX_SAFE_INTEGER) && Array.isArray(data.issues), 'INVALID_RESPONSE');
-          need(data.total <= maxTotal, 'ROW_BUDGET');
-          total ??= data.total;
-          need(data.total === total && data.startAt === start, 'INCOMPLETE_PAGINATION');
-          const count = Math.min(data.maxResults, total - start);
-          need(data.issues.length === count, 'INCOMPLETE_PAGINATION');
-          for (const raw of data.issues) {
-            need(dict(raw) && issueOK(raw.key) && idOK(raw.id) && dict(raw.fields), 'INVALID_RESPONSE');
-            need(scopeKeys.has(raw.key.split('-')[0]), 'ISSUE_OUT_OF_SCOPE');
-            need(!seen.has(raw.key), 'INCOMPLETE_PAGINATION');
-            seen.add(raw.key);
-            out.push({ key: raw.key, id: raw.id, fields: raw.fields });
-          }
-          if (out.length === total) return { complete: true, total, issues: out };
-          need(data.issues.length > 0, 'INCOMPLETE_PAGINATION');
-        }
-        fail('PAGE_BUDGET');
+        const { total, issues } = await paginate(op, jql, fields, { maxResults, maxTotal, scoped: true });
+        return { complete: true, total, issues };
       });
     },
     async transitions(key) {
@@ -316,42 +358,44 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
       return run(async (op) => {
         await identity(op);
         const target = await findIssue(op, key);
-        const rows = [];
-        const ids = new Set();
-        let total;
-        for (let page = 0; page < cap.maxPages; page++) {
-          const start = rows.length;
-          const size = Math.min(cap.pageSize, cap.maxRows - start);
-          const data = await request(op, worklogsPath(target) + '?startAt=' + start + '&maxResults=' + size);
-          need(int(data.total, 0, Number.MAX_SAFE_INTEGER), 'INCOMPLETE_PAGINATION');
-          need(data.total <= cap.maxRows, 'ROW_BUDGET');
-          total ??= data.total;
-          const count = Math.min(data.maxResults, total - start);
-          // Some Jira Data Center builds ignore startAt/maxResults and return the
-          // complete collection in one response (with startAt=0 and maxResults=total).
-          // Accept that shape only when the first response itself contains every row;
-          // any other page still has to honor the requested offset and page size.
-          const wholeCollection = start === 0 && data.startAt === 0 &&
-            int(data.maxResults, 1, Number.MAX_SAFE_INTEGER) &&
-            Array.isArray(data.worklogs) && data.worklogs.length === total;
-          need(data.total === total && Array.isArray(data.worklogs) &&
-            (wholeCollection || (data.startAt === start && int(data.maxResults, 1, size) &&
-              data.worklogs.length === count)) &&
-            (!Object.hasOwn(data, 'isLast') || data.isLast === (wholeCollection || start + count === total)),
-          'INCOMPLETE_PAGINATION');
-          for (const raw of data.worklogs) {
-            const row = normalizeWorklog(raw, target, undefined, display);
-            need(!ids.has(row.id), 'INCOMPLETE_PAGINATION');
-            ids.add(row.id);
-            rows.push(row);
-          }
-          if (rows.length === total) return { complete: true, rows };
-        }
-        fail('PAGE_BUDGET');
+        return { complete: true, rows: await worklogPages(op, target, display) };
       });
     },
   };
-  if (!authorizeWrite) return Object.freeze(reader);
+  // Read-only, cross-project aggregate. It is attached to the reader only and is not
+  // part of the writer surface. It skips issueAllowed/scopeKeys on purpose: results are
+  // reduced to {issueKey, authorKey, started, seconds} so no summaries or comments leave.
+  const aggregate = {
+    async searchWorklogAggregate(jql, { maxResults = 50, maxTotal = 500 } = {}) {
+      need(typeof jql === 'string' && jql.length > 0 && jql.length <= 8000 && text(jql, 8000), 'INVALID_JQL');
+      need(int(maxResults, 1, cap.pageSize) && int(maxTotal, 1, 5000), 'INVALID_LIMITS');
+      return run(async (op) => {
+        await identity(op);
+        const { total, issues } = await paginate(op, jql, ['worklog'], { maxResults, maxTotal, scoped: false });
+        const worklogs = [];
+        for (const issue of issues) {
+          const wl = issue.fields.worklog;
+          need(dict(wl) && Array.isArray(wl.worklogs) && int(wl.total, 0, Number.MAX_SAFE_INTEGER) &&
+            wl.worklogs.length <= wl.total, 'INVALID_RESPONSE');
+          const target = { key: issue.key, id: issue.id };
+          let rows;
+          if (wl.total > wl.worklogs.length) rows = await worklogPages(op, target);
+          else {
+            const ids = new Set();
+            rows = wl.worklogs.map((raw) => {
+              const row = normalizeWorklog(raw, target);
+              need(!ids.has(row.id), 'INCOMPLETE_PAGINATION');
+              ids.add(row.id);
+              return row;
+            });
+          }
+          for (const row of rows) worklogs.push({ issueKey: issue.key, authorKey: row.authorKey, started: row.started, seconds: row.seconds });
+        }
+        return { complete: true, total, worklogs };
+      });
+    },
+  };
+  if (!authorizeWrite) return Object.freeze({ ...reader, ...aggregate });
 
   async function approve(op, userKey, action, ticket) {
     let approved;
@@ -449,7 +493,10 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
  * myself() -> {key}; scope(projectKey) -> {projectKey, browse:true};
  * issue(issueKey) -> {key, id, projectKey, issueType:{id,name,subtask}, assigneeKey};
  * getWorklog(issueKey,id) -> {id,issue,authorKey,started,seconds,comment};
- * listWorklogs(issueKey) -> {complete:true,rows:[worklog,...]} or throws.
+ * listWorklogs(issueKey) -> {complete:true,rows:[worklog,...]} or throws;
+ * searchWorklogAggregate(jql) -> {complete:true,total,worklogs:[{issueKey,authorKey,started,seconds}]}
+ * is reader-only (absent from the writer), skips the project-scope assertion and drops
+ * summaries and comments, so the Host can total an author's time across visible projects.
  */
 export function createJiraRest(options) {
   return build(options);

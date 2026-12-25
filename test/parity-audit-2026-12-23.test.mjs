@@ -48,7 +48,7 @@ function fakeJira() {
     assignee: issue.assigneeKey ? { key: issue.assigneeKey, name: issue.assigneeKey } : null,
     summary: issue.key + ' summary', status: { name: 'Open' }, resolution: null,
     ...(issue.parentKey ? { parent: { key: issue.parentKey } } : {}),
-    ...(issue.epicLink ? { customfield_10006: issue.epicLink } : {}) });
+    ...(issue.epicLink ? { customfield_90006: issue.epicLink } : {}) });
   const paged = (list, query) => {
     const startAt = Number(query.get('startAt') ?? 0);
     const size = Number(query.get('maxResults') ?? 50);
@@ -172,7 +172,7 @@ test('query reports a selector that only partly resolved instead of a smaller an
 });
 
 test('transition preview carries the selector shortfall onto the frozen plan', async (t) => {
-  const { issueService } = await rig(t, { profile: { version: 1, custom_fields: { epic_link: 'customfield_10006' },
+  const { issueService } = await rig(t, { profile: { version: 1, custom_fields: { epic_link: 'customfield_90006' },
     projects: { TEST: { workflow: { status_chain: ['Open', 'In Progress'] } } } } });
   const preview = await issueService.previewTransition({ uf: 'uf1', epics: 'TEST-1,TEST-404', to: 'In Progress' });
   assert.equal(preview.rows.length, 2);

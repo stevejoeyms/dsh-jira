@@ -7,6 +7,7 @@ import { createWorklogService, WorklogError } from './src/worklog-service.mjs';
 import { createIssueService, IssueError } from './src/issue-service.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 
 export const name = 'jira-assistant';
 export const inject = ['tools'];
@@ -91,7 +92,7 @@ export function apply(ctx, config = {}) {
     PREFLIGHT_FAILED: '预览校验没有通过，请按返回的行号修正后重试。',
     INVALID_REQUEST: '参数不符合要求，请按工具说明检查。',
     BATCH_BUSY: '该账号正有另一个台账在写入，请稍后重新提交。',
-    PROFILE_REQUIRED: '这个操作需要本机配置文件 jira-assistant.profiles.json（字段映射、验收清单字段等）。',
+    PROFILE_REQUIRED: (d) => `这个操作需要本机配置文件 jira-assistant.profiles.json（字段映射、验收清单字段等）。请在 ${d?.path ?? '%USERPROFILE%\\.dsh\\jira-assistant.profiles.json'} 创建，可参考示例文件 ${d?.example ?? 'jira-assistant.profiles.example.json'}。`,
     PROFILE_INVALID: '本机配置文件格式不正确，请检查 jira-assistant.profiles.json。',
     RESTORE_EMPTY: '没有可恢复的已删除工时（只恢复已确认删除成功的行）。',
     CALENDAR_COVERAGE_MISSING: '日期超出内置节假日日历的覆盖范围，请显式允许按工作日回退或缩小范围。',
@@ -129,7 +130,8 @@ export function apply(ctx, config = {}) {
     try { return JSON.stringify(await work(args, exec)); }
     catch (error) {
       if (isToolError(error)) {
-        const hint = ERROR_HINTS[error.code];
+        const entry = ERROR_HINTS[error.code];
+        const hint = typeof entry === 'function' ? entry(error.detail) : entry;
         throw new Error(error.code + (error.detail ? ' ' + JSON.stringify(error.detail) : '') + (hint ? '：' + hint : ''));
       }
       throw new Error('JIRA_TOOL_FAILED');
@@ -137,17 +139,27 @@ export function apply(ctx, config = {}) {
   };
   const output = { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] };
 
-  ctx.tools.register(defineTool({
-    name: 'jira_query_issue',
-    description: '只读查询 Jira 工单及其工时记录（默认全部；可用 from/to 按业务日期筛选）。不写入，不需要批准。',
-    parameters: {
-      issue: { type: 'string', required: true, description: 'Jira 工单键，如 DEMO-123' },
-      from: { type: 'string', description: '可选：起始业务日期 YYYY-MM-DD（含），按 Asia/Shanghai 划分' },
-      to: { type: 'string', description: '可选：结束业务日期 YYYY-MM-DD（含），按 Asia/Shanghai 划分' },
-    },
-    output, execute: run(({ issue, from, to }) => service.queryIssue({ issue,
-      ...(from !== undefined ? { from } : {}), ...(to !== undefined ? { to } : {}) })),
-  }));
+  // Bundled skill. Optional: a host without the `skills` service, a missing file or a
+  // failing register() leaves every tool registered and only the doctor warning behind.
+  let skillRegistered = false;
+  try {
+    const content = readFileSync(new URL('./skills/jira-assistant/SKILL.md', import.meta.url), 'utf8');
+    if (typeof ctx.inject === 'function') ctx.inject(['skills'], (skillCtx) => {
+      try {
+        skillCtx.effect(() => {
+          let dispose;
+          try {
+            dispose = skillCtx.skills.register({ name: 'jira-assistant', source: 'bundled', content,
+              description: 'Jira 批量操作（工时核查、新增、删除与恢复，克隆工单，验收清单，状态流转）：写入铁律与业务规则；所有写入先预览、经用户明确同意并通过 DSH 审批后才提交。',
+              invocation: { modelInvocable: true, userInvocable: true } });
+            skillRegistered = true;
+          } catch { skillRegistered = false; }
+          return () => { skillRegistered = false; try { dispose?.(); } catch { /* disposal must not throw */ } };
+        });
+      } catch { skillRegistered = false; }
+    });
+  } catch { skillRegistered = false; }
+
   ctx.tools.register(defineTool({
     name: 'jira_preview_worklogs',
     description: '校验草案并冻结一份待审批的 Jira 工时台账；不写入 Jira。rows 为 1–50 行：' +
@@ -155,33 +167,17 @@ export function apply(ctx, config = {}) {
       '区间新增 {"op":"add","uf":"账号","issue":"KEY-1","start":"YYYY-MM-DD","end":"YYYY-MM-DD","seconds":秒,"actuals":{"YYYY-MM-DD":{"comment":"备注"}}}（按日历跳过休息日）；' +
       '原时长调整 {"op":"adjust","uf":"账号","issue":"KEY-1","worklogId":"ID","seconds":新秒数}；' +
       '删除 {"op":"delete","uf":"账号","issue":"KEY-1","worklogId":"ID"}（可恢复，见 jira_preview_restore）。' +
-      '把返回的台账完整展示给用户；只有用户明确同意后才可调用 jira_commit_worklogs。',
+      '把返回的台账完整展示给用户；写入只能经由 jira_commit，且必须在用户明确同意所展示的台账之后。',
     parameters: { rows: { type: 'array', required: true, items: { type: 'json' },
       description: '1–50 行 add/adjust/delete 工时操作；时长 1–28800 秒；时间为北京时间。' },
       allowWeekdayFallback: { type: 'boolean', description: '区间补记的日期超出内置日历覆盖范围时，是否按周一至周五回退（默认拒绝）' } },
     output, execute: run((args) => service.previewBatch(args)),
   }));
   ctx.tools.register(defineTool({
-    name: 'jira_commit_worklogs',
-    description: '提交一份已预览且未过期的台账；执行前会通过 DSH 原生审批请求真人确认，只有「允许一次」才会写入。' +
-      '同一台账只能提交一次；任何结果不确定都会暂停余项，不会自动重发。',
-    parameters: {
-      batchId: { type: 'string', required: true, description: 'jira_preview_worklogs 返回的 batchId' },
-      digest: { type: 'string', required: true, description: '台账的 SHA-256 摘要' },
-    },
-    output, execute: run((args, exec) => service.commitBatch(args, { approval: approvalService(), exec })),
-  }));
-  ctx.tools.register(defineTool({
     name: 'jira_receipt',
-    description: '查看某批次台账的当前状态与逐行回执（不访问 Jira）。',
+    description: '查看某批次台账的当前状态与逐行回执（不访问 Jira）。写入只能经由 jira_commit，且必须在用户明确同意所展示的台账之后。',
     parameters: { batchId: { type: 'string', required: true, description: '批次 ID' } },
     output, execute: run(({ batchId }) => service.receipt({ batchId })),
-  }));
-  ctx.tools.register(defineTool({
-    name: 'jira_reconcile_worklogs',
-    description: '对结果不确定（待核实）的批次只读核对 Jira 实际状态并更新回执；绝不重发写入。',
-    parameters: { batchId: { type: 'string', required: true, description: '批次 ID' } },
-    output, execute: run(({ batchId }) => service.reconcileBatch({ batchId })),
   }));
   // ── Migrated capabilities (intent-level; no role selection or command syntax) ──
   const defined = (obj) => Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
@@ -189,7 +185,9 @@ export function apply(ctx, config = {}) {
     name: 'jira_query_worklogs',
     description: '只读查询工时明细（不写入、不需要批准）。可按工单键 keys、Epic epics、JQL、项目 project（可配 status）或 extraJql 选择范围，' +
       '再用 from/to（业务日）、uf、author 过滤；by 可按 entry/issue/author 聚合；full 返回备注；export 可导出 json/csv/xlsx 到本机目录' +
-      '（xlsx 为多表工作簿：按月/按Issue/按人汇总、人x月份、人xEpic、明细与说明，1 人天 = 8 小时）。',
+      '（xlsx 为多表工作簿：按月/按Issue/按人汇总、人x月份、人xEpic、明细与说明，1 人天 = 8 小时）。' +
+      '只给一个工单键（无其他选择条件、无 uf/author 过滤、不导出、by 为 entry）时，改为返回该工单的摘要、类型、状态、解决结果、经办人及其工时。' +
+      '写入只能经由 jira_commit，且必须在用户明确同意所展示的台账之后。',
     parameters: {
       keys: { type: 'string', description: '逗号分隔的工单键，如 DEMO-1,DEMO-2' },
       epics: { type: 'string', description: '逗号分隔的 Epic 键（含子项）' },
@@ -210,7 +208,7 @@ export function apply(ctx, config = {}) {
   }));
   ctx.tools.register(defineTool({
     name: 'jira_preview_restore',
-    description: '为某个已确认删除工时的批次生成「恢复」预览台账：只包含已核实删除的行，保留原始时间/时长/备注；不写入 Jira，需另行提交审批。',
+    description: '为某个已确认删除工时的批次生成「恢复」预览台账：只包含已核实删除的行，保留原始时间/时长/备注；不写入 Jira，需另行提交审批。写入只能经由 jira_commit，且必须在用户明确同意所展示的台账之后。',
     parameters: { batchId: { type: 'string', required: true, description: '包含已删除工时的批次 ID' } },
     output, execute: run(({ batchId }) => service.previewRestore({ batchId })),
   }));
@@ -220,7 +218,7 @@ export function apply(ctx, config = {}) {
       'action=clone 克隆工单（uf, source, targetProject, fields?, parent?, estimate?, count? 或 sources[]）；' +
       'action=acc 修改验收清单（uf, issue 或 items:[{issue,checklist}]，checklist:[{name,checked,isHeader?}]，只允许把非标题项从否改为是）；' +
       'action=transition 流转状态（uf, issue 或 issues[] 或 keys/epics/jql/project+status 范围, to?（状态或动作名，缺省按状态链推进）, useChain?, resolution?, fields?）。' +
-      '把返回台账完整展示给用户，用户明确同意后才调用 jira_commit。',
+      '把返回台账完整展示给用户；写入只能经由 jira_commit，且必须在用户明确同意所展示的台账之后。',
     parameters: {
       action: { type: 'string', required: true, description: 'clone | acc | transition' },
       uf: { type: 'string', required: true, description: '执行账号 UF' },
@@ -255,7 +253,7 @@ export function apply(ctx, config = {}) {
   }));
   ctx.tools.register(defineTool({
     name: 'jira_commit',
-    description: '提交任意一份已预览且未过期的台账（工时、克隆、验收、流转）；执行前通过 DSH 原生审批请求真人确认，只有「允许一次」才会写入。' +
+    description: '唯一的提交/写入工具：提交任意一份已预览且未过期的台账（工时、克隆、验收、流转）；仅在用户明确同意所展示的台账后调用；执行前通过 DSH 原生审批请求真人确认，只有「允许一次」才会写入。' +
       '验收清单批次必须显式传 accepted: true。同一台账只能提交一次；结果不确定会暂停余项，不会自动重发。',
     parameters: {
       batchId: { type: 'string', required: true, description: '预览返回的 batchId' },
@@ -271,7 +269,7 @@ export function apply(ctx, config = {}) {
   }));
   ctx.tools.register(defineTool({
     name: 'jira_reconcile',
-    description: '对任意结果不确定（待核实）的批次只读核对 Jira 实际状态并更新回执；绝不重发写入。',
+    description: '对任意结果不确定（待核实）的批次只读核对 Jira 实际状态并更新回执；绝不重发写入。写入只能经由 jira_commit，且必须在用户明确同意所展示的台账之后。',
     parameters: { batchId: { type: 'string', required: true, description: '批次 ID' } },
     output, execute: run(async ({ batchId }) => {
       const info = service.receipt({ batchId });
@@ -280,13 +278,13 @@ export function apply(ctx, config = {}) {
   }));
   ctx.tools.register(defineTool({
     name: 'jira_runs',
-    description: '列出最近的台账批次（类型、状态、行数、已核实数），不访问 Jira。',
+    description: '列出最近的台账批次（类型、状态、行数、已核实数），不访问 Jira。写入只能经由 jira_commit，且必须在用户明确同意所展示的台账之后。',
     parameters: { limit: { type: 'number', description: '返回条数 1–50，默认 20' } },
     output, execute: run((args) => service.runs(args)),
   }));
   ctx.tools.register(defineTool({
     name: 'jira_holidays',
-    description: '查询内置中国法定工作日历：覆盖范围、节假日与调休工作日；超出覆盖范围默认拒绝。',
+    description: '查询内置中国法定工作日历：覆盖范围、节假日与调休工作日；超出覆盖范围默认拒绝。写入只能经由 jira_commit，且必须在用户明确同意所展示的台账之后。',
     parameters: {
       from: { type: 'string', description: '起始日期 YYYY-MM-DD' },
       to: { type: 'string', description: '结束日期 YYYY-MM-DD' },
@@ -297,9 +295,14 @@ export function apply(ctx, config = {}) {
   }));
   ctx.tools.register(defineTool({
     name: 'jira_doctor',
-    description: '本机环境自检：配置、账号令牌可读性、台账、配置档案与日历覆盖；默认不访问 Jira，ping=true 时只对每个启用账号做一次只读身份校验。',
+    description: '本机环境自检：配置、账号令牌可读性、台账、配置档案与日历覆盖；默认不访问 Jira，ping=true 时只对每个启用账号做一次只读身份校验。写入只能经由 jira_commit，且必须在用户明确同意所展示的台账之后。',
     parameters: { ping: { type: 'boolean', description: '是否做只读身份校验' } },
-    output, execute: run((args) => service.doctor(args)),
+    output, execute: run(async (args) => {
+      const result = await service.doctor(args);
+      // A missing skill is a warning only: the tools work without it, so `ok` is untouched.
+      const skill = { name: 'skill', ok: true, registered: skillRegistered, ...(skillRegistered ? {} : { warning: 'SKILL_NOT_REGISTERED' }) };
+      return { ...result, checks: [...result.checks, skill] };
+    }),
   }));
 
   // Sidebar page data. Optional: the plugin still loads when no web server exists.

@@ -135,7 +135,8 @@ async function rig(t, { mutateConfig, keyOf } = {}) {
   jira.addWorklog(jira.issues.get('TEST-2'), { id: 3, authorKey: 'uf2', day: '2026-12-01', clock: '13:00', seconds: 1800, comment: '他人日志' });
   const store = { getToken: async (ref) => { const found = Object.entries({ [REF(1)]: 'uf1', [REF(2)]: 'uf2' }).find(([r]) => r === ref); return found ? tokens[found[1]] : null; } };
   let clock = Date.UTC(2026, 11, 23, 2, 0);
-  const service = createWorklogService({ configPath, store, dbPath: join(dir, 'ledger.sqlite'), transport: jira.transport, now: () => clock, ttlMs: 60_000 });
+  const service = createWorklogService({ configPath, store, dbPath: join(dir, 'ledger.sqlite'), transport: jira.transport, now: () => clock, ttlMs: 60_000,
+    profilePath: join(dir, 'no-profiles.json') });
   t.after(async () => { service.close(); await rm(dir, { recursive: true, force: true }); });
   return { dir, configPath, jira, service, store, advance: (ms) => { clock += ms; } };
 }
@@ -248,7 +249,7 @@ test('commit without approval channel, with rejection, cancelled, thrown request
   assert.equal(rejected.status, 'rejected');
   assert.equal(calls.length, 1);
   assert.equal(calls[0].agent, exec.agent);
-  assert.equal(calls[0].toolName, 'jira_commit_worklogs');
+  assert.equal(calls[0].toolName, 'jira_commit');
   assert.equal(calls[0].callId, 'call-1');
   assert.ok(calls[0].reason.includes(preview.batchId.slice(0, 8)));
   assert.ok(calls[0].displayReason.en.includes(preview.batchId.slice(0, 8)));

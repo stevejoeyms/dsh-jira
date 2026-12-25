@@ -18,8 +18,12 @@ const CLOCK = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const TZ = /^[+-](?:[01]\d|2[0-3])[0-5]\d$/;
 const UF = /^[A-Za-z0-9_-]{1,64}$/;
 const STANDARD = new Set(['summary', 'description', 'assignee', 'priority', 'components', 'labels', 'timetracking', 'issuetype', 'project', 'parent']);
-const KINDS = ['id_value_fields', 'picker_fields', 'multi_user_fields', 'number_fields', 'sprint_fields', 'date_fields', 'raw_fields'];
+export const KINDS = ['id_value_fields', 'picker_fields', 'multi_user_fields', 'number_fields', 'sprint_fields', 'date_fields', 'raw_fields'];
 const ROLES = ['BA', 'DA', 'DEV', 'QA', 'PM', 'OTHER'];
+// Clone copy/drop lists also accept raw customfield ids and fixVersions (jira-kit style).
+const RAW_COPY = (x) => CF.test(x) || x === 'fixVersions';
+// The ACC logical name has two spellings; they may share one id.
+const ACC_ALIASES = new Set(['acc', 'acceptance_criteria_checklist']);
 
 export const defaultProfilesPath = () => join(homedir(), '.dsh', 'jira-assistant.profiles.json');
 
@@ -34,10 +38,11 @@ function validProject(v, logicalNames) {
   need(keysWithin(v, ['project_key', 'clone', 'workflow', 'worklog', 'field_mappings', 'acc_field', 'required_fields', 'ownership']), 'PROFILE_INVALID_PROJECT');
   if (v.project_key !== undefined) need(typeof v.project_key === 'string' && PROJECT.test(v.project_key), 'PROFILE_INVALID_PROJECT');
   const fieldName = (x) => typeof x === 'string' && (STANDARD.has(x) || (LOGICAL.test(x) && logicalNames.has(x)));
+  const cloneFieldName = (x) => typeof x === 'string' && (fieldName(x) || RAW_COPY(x));
   if (v.clone !== undefined) {
     need(isObject(v.clone) && keysWithin(v.clone, ['copy_fields', 'drop_fields']), 'PROFILE_INVALID_CLONE');
     for (const key of ['copy_fields', 'drop_fields']) if (v.clone[key] !== undefined) {
-      need(Array.isArray(v.clone[key]) && v.clone[key].length <= 100 && v.clone[key].every(fieldName), 'PROFILE_INVALID_CLONE');
+      need(Array.isArray(v.clone[key]) && v.clone[key].length <= 100 && v.clone[key].every(cloneFieldName), 'PROFILE_INVALID_CLONE');
     }
   }
   if (v.workflow !== undefined) {
@@ -80,8 +85,10 @@ export function parseProfiles(text) {
   need(keysWithin(raw, ['version', 'custom_fields', 'field_types', 'field_mappings', 'projects', 'rules']) && raw.version === 1, 'PROFILE_INVALID');
   const custom = raw.custom_fields ?? {};
   need(isObject(custom) && Object.entries(custom).every(([logical, id]) => LOGICAL.test(logical) && typeof id === 'string' && CF.test(id)), 'PROFILE_INVALID_FIELDS');
-  const ids = Object.values(custom);
-  need(new Set(ids).size === ids.length, 'PROFILE_INVALID_FIELDS');
+  // Ids must be unique, except that the two ACC aliases may share one id.
+  const ids = Object.entries(custom).filter(([k]) => !ACC_ALIASES.has(k)).map(([, id]) => id);
+  const accIds = new Set(Object.entries(custom).filter(([k]) => ACC_ALIASES.has(k)).map(([, id]) => id));
+  need(new Set(ids).size === ids.length && accIds.size <= 1 && !ids.some((id) => accIds.has(id)), 'PROFILE_INVALID_FIELDS');
   const types = raw.field_types ?? {};
   need(isObject(types) && Object.entries(types).every(([kind, names]) => KINDS.includes(kind) && Array.isArray(names) &&
     names.every((n) => typeof n === 'string' && LOGICAL.test(n) && Object.hasOwn(custom, n))), 'PROFILE_INVALID_FIELD_TYPES');
@@ -132,7 +139,13 @@ function createProfileSet(data, configured) {
     statusChain(projectKey) { return [...(project(projectKey).workflow?.status_chain ?? [])]; },
     timeRange(projectKey) { return [...(project(projectKey).worklog?.default_time_range ?? ['20:00', '21:59'])]; },
     timezone(projectKey) { return project(projectKey).worklog?.timezone ?? '+0800'; },
-    accField(projectKey) { return project(projectKey).acc_field ?? data.custom_fields.acc ?? null; },
+    accField(projectKey) {
+      return project(projectKey).acc_field ?? data.custom_fields.acc ?? data.custom_fields.acceptance_criteria_checklist ?? null;
+    },
+    // Logical name for a raw customfield id, skipping the ACC aliases; null when unmapped.
+    logicalOf(id) {
+      return Object.keys(data.custom_fields).find((k) => data.custom_fields[k] === id && !ACC_ALIASES.has(k)) ?? null;
+    },
     epicLinkField() { return data.custom_fields.epic_link ?? null; },
     requiredFields(projectKey) { return project(projectKey).required_fields ?? null; },
     globalMonthlyCheck() { return configured && data.rules.globalMonthlyCheck === true; },

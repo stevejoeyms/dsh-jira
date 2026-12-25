@@ -293,8 +293,8 @@ async function routeRig(t, configPath, extraConfig = {}) {
   const path = configPath ?? join(dir, 'jira.json');
   const tools = [], routes = [];
   plugin.apply({ tools: { register: (tool) => tools.push(tool) },
-    inject: (deps, callback) => { assert.deepEqual(deps, ['webServer']); callback({ effect(fn) { fn(); }, webServer: { register(route) { routes.push(route); return () => {}; } } }); } },
-  { configPath: path, ...extraConfig });
+    inject: (deps, callback) => { if (deps[0] === 'skills') return; assert.deepEqual(deps, ['webServer']); callback({ effect(fn) { fn(); }, webServer: { register(route) { routes.push(route); return () => {}; } } }); } },
+  { configPath: path, profilePath: join(dir, 'no-profiles.json'), ...extraConfig });
   assert.equal(routes.length, 1);
   assert.equal(routes[0].kind, 'exact'); assert.equal(routes[0].path, '/jira-assistant/config');
   assert.equal(routes[0].auth, 'required');
@@ -498,21 +498,22 @@ test('route: a corrupt secret store is reported as storeError STORE_CORRUPT and 
   assert.deepEqual(await listFiles(r.dir), ['jira.json', 'jira.secrets.json']);
 });
 
-test('route: the plugin registers the five real worklog tools; they fail closed on the empty template and never expose account data', { skip: noRoute }, async (t) => {
+test('route: the plugin registers the ten tools; they fail closed on the empty template and never expose account data', { skip: noRoute }, async (t) => {
   // :memory: keeps the ledger out of the temp directory the fixture deletes afterwards.
   const r = await routeRig(t, undefined, { dbPath: ':memory:' });
-  assert.deepEqual(r.tools.map((x) => x.name), ['jira_query_issue', 'jira_preview_worklogs', 'jira_commit_worklogs', 'jira_receipt', 'jira_reconcile_worklogs',
-    'jira_query_worklogs', 'jira_preview_restore', 'jira_preview_issue', 'jira_commit', 'jira_reconcile', 'jira_runs', 'jira_holidays', 'jira_doctor']);
+  assert.deepEqual(r.tools.map((x) => x.name).sort(), ['jira_commit', 'jira_doctor', 'jira_holidays', 'jira_preview_issue', 'jira_preview_restore',
+    'jira_preview_worklogs', 'jira_query_worklogs', 'jira_receipt', 'jira_reconcile', 'jira_runs']);
+  const tool = (name) => r.tools.find((x) => x.name === name);
   const originalFetch = globalThis.fetch; let fetched = 0;
   globalThis.fetch = async () => { fetched++; throw new Error('NETWORK_MUST_NOT_BE_CALLED'); };
   t.after(() => { globalThis.fetch = originalFetch; });
   const miss = randomUUID();
   await r.call('GET');   // seeds the empty first-run template
-  await assert.rejects(r.tools[0].execute({ issue: 'TEST-1' }), /NO_ACCOUNT_FOR_PROJECT/);
-  await assert.rejects(r.tools[1].execute({ rows: [] }), /INVALID_REQUEST/);
-  await assert.rejects(r.tools[2].execute({ batchId: miss, digest: 'a'.repeat(64) }), /BATCH_NOT_FOUND/);
-  await assert.rejects(r.tools[3].execute({ batchId: miss }), /BATCH_NOT_FOUND/);
-  await assert.rejects(r.tools[4].execute({ batchId: miss }), /BATCH_NOT_FOUND/);
+  await assert.rejects(tool('jira_query_worklogs').execute({ keys: 'TEST-1' }), /NO_ACCOUNT_FOR_PROJECT/);
+  await assert.rejects(tool('jira_preview_worklogs').execute({ rows: [] }), /INVALID_REQUEST/);
+  await assert.rejects(tool('jira_commit').execute({ batchId: miss, digest: 'a'.repeat(64) }), /BATCH_NOT_FOUND/);
+  await assert.rejects(tool('jira_receipt').execute({ batchId: miss }), /BATCH_NOT_FOUND/);
+  await assert.rejects(tool('jira_reconcile').execute({ batchId: miss }), /BATCH_NOT_FOUND/);
   assert.equal(fetched, 0, 'none of these refusals reaches the network');
   assert.ok(!/"token"|cred:/.test(JSON.stringify((await r.call('GET')).json())));
 });
@@ -956,7 +957,7 @@ test('verify: every call is a read-only GET to an allowed endpoint, across schem
 
 // ─── 7. UI (hand-rolled React harness over the real Host endpoint) ────────────
 const clientSource = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
-const TOOL_KEYS = ['jira_preview_worklogs', 'jira_commit_worklogs', 'jira_receipt', 'jira_reconcile_worklogs'];
+const TOOL_KEYS = ['jira_preview_worklogs', 'jira_commit', 'jira_receipt', 'jira_reconcile'];
 function endpointBackend(r) {
   return {
     get: async () => { try { return { status: 200, body: await r.endpoint.snapshot() }; } catch (error) { return { status: STATUS[routeCode(error)] ?? 500, body: { error: routeCode(error) } }; } },

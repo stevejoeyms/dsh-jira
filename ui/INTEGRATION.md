@@ -7,7 +7,7 @@
 在包名为 `dsh-jira-assistant` 的插件 manifest 中，包含 `ui/client.js`，导出 `./client` 指向该文件，声明 `dsh.client: { "platform": "web" }`。保留 Host 入口和 `dsh.bundle.patch`。Bundle patch 的启用 Loader 行的 `name` 必须精确等于包名。这个 JS 文件是预构建 browser factory；只请求共享 React，不需另行转译。禁止直接用 Node import 此入口或在别的页面通过 DOM 注入执行。
 
 - `sidebar.panellist`：注册 `{ name: 'sidebar.panellist', id: 'jira-assistant', order: 20, label: 'Jira 助手' }`；`main`：注册 `{ name: 'main', key: 'jira-assistant' }`。
-- `tool.call.toolview`：为 `jira_preview_worklogs`、`jira_commit_worklogs`、`jira_receipt`、`jira_reconcile_worklogs` 四个键注册同一个台账视图。服务端工具结果应为单个 `{ type: 'text', text: JSON.stringify(data) }`，数据形状为 `{ synthetic: false, batchId, digest, status, instance, zone, createdAt, expiresAt, warnings, rows, ... }`；计划行至少包含 `op`（`add` 或 `adjust`）、`uf`、`issue`、正整数 `seconds`、`state`，另展示 `n`、`day`、`start_time`、`comment`、`before`、`worklogId`、`reason`、`createdId` 等已提供字段。任何 `synthetic: true`、格式不符或错误结果显示为不可渲染，不输出原始内容。视图只展示台账，不是安全认证或批准依据；写入审批由对话中的 DSH 原生审批完成。
+- `tool.call.toolview`：为 `jira_preview_worklogs`、`jira_commit`、`jira_receipt`、`jira_reconcile` 四个键注册同一个台账视图。服务端工具结果应为单个 `{ type: 'text', text: JSON.stringify(data) }`，数据形状为 `{ synthetic: false, batchId, digest, status, instance, zone, createdAt, expiresAt, warnings, rows, ... }`；计划行至少包含 `op`（`add` 或 `adjust`）、`uf`、`issue`、正整数 `seconds`、`state`，另展示 `n`、`day`、`start_time`、`comment`、`before`、`worklogId`、`reason`、`createdId` 等已提供字段。任何 `synthetic: true`、格式不符或错误结果显示为不可渲染，不输出原始内容。视图只展示台账，不是安全认证或批准依据；写入审批由对话中的 DSH 原生审批完成。
 
 ## 证据与验收
 

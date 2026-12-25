@@ -48,7 +48,7 @@ test('verified reader uses exact scoped REST v2 templates and returns projected 
   assert.deepEqual(await rest.issue('TEST-1'), { id: '1001', key: 'TEST-1', projectKey: 'TEST',
     issueType: { id: '5', name: 'Sub-task', subtask: true }, assigneeKey: me.key, summary: null, status: null, resolution: null });
   assert.deepEqual(await rest.getWorklog('TEST-1', '81'), clean);
-  assert.deepEqual(Object.keys(rest).sort(), ['getWorklog', 'issue', 'issueFields', 'listWorklogs', 'myself', 'scope', 'search', 'transitions'].sort());
+  assert.deepEqual(Object.keys(rest).sort(), ['getWorklog', 'issue', 'issueFields', 'listWorklogs', 'myself', 'scope', 'search', 'searchWorklogAggregate', 'transitions'].sort());
   assert.deepEqual(calls.map(({ url }) => url), ['/myself', '/myself', '/project/TEST',
     '/mypermissions?projectId=110&permissions=BROWSE_PROJECTS', '/myself', issuePath, '/myself', issuePath, singlePath]
     .map((path) => prefix + path));
