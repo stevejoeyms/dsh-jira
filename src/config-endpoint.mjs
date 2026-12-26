@@ -7,8 +7,8 @@ import { createDeploymentSettings } from './deployment-settings.mjs';
 const fail = (code, reason, field, cause) => { throw Object.assign(new Error(code), { reason, field, cause }); };
 const keys = (value, names) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === names.length && names.every((k) => Object.hasOwn(value, k));
-const UF = /^[A-Za-z0-9_-]{1,64}$/;
-const PROJECT = /^[A-Z][A-Z0-9]{0,31}$/;
+const UF = /^[A-Za-z0-9_.@-]{1,64}$/;
+const PROJECT = /^[A-Z][A-Z0-9_]{0,31}$/;
 const REF = /^cred:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const STORE_ERRORS = new Set(['STORE_UNAVAILABLE', 'STORE_UNREADABLE', 'STORE_CORRUPT']);
@@ -130,17 +130,21 @@ export function createConfigEndpoint({ configPath, store, verify } = {}) {
     const draft = parseDraft(body);
     return serial(async () => {
       const previous = await current(body.digest);
+      const instanceChanged = previous.instance !== draft.instance;
+      // Security (P0-01): when the Jira instance changes, NEVER reuse an old
+      // credentialRef. Fresh refs guarantee that even if post-save cleanup fails,
+      // the new instance can never read or send the old instance's PAT.
       const retained = new Map(previous.accounts.map((a) => [a.uf.toUpperCase(), a.credentialRef]));
       const used = new Set();
       const accounts = draft.accounts.map((a) => {
-        let ref = retained.get(a.uf.toUpperCase());
+        let ref = instanceChanged ? null : retained.get(a.uf.toUpperCase());
         if (!ref || used.has(ref)) {
           do { ref = 'cred:' + randomUUID(); } while (used.has(ref) || previous.accounts.some((p) => p.credentialRef === ref));
         }
         used.add(ref);
         return { ...a, credentialRef: ref };
       });
-      // 1. Protect every new token before anything is written; an unusable
+      // 1. Protect every new token BEFORE anything is written; an unusable
       //    protector refuses the whole change.
       const staged = [];
       for (const a of accounts) {
@@ -150,18 +154,20 @@ export function createConfigEndpoint({ configPath, store, verify } = {}) {
           error?.message === 'INVALID_TOKEN' ? 'INVALID_TOKEN' : undefined, 'token'); }
       }
       // 2. Replace the configuration from its current digest; a refusal here
-      //    leaves every token and verification untouched.
+      //    leaves every existing token and verification completely untouched.
+      //    When instanceChanged is true, every account uses a fresh credentialRef
+      //    so even if step 3 fails, the new config can never read an old instance's PAT.
       const text = JSON.stringify({ version: 1, instance: draft.instance, projects: draft.projects,
         accounts: accounts.map(({ uf, enabled, projects, credentialRef }) => ({ uf, credentialRef, enabled, projects })) });
       let next;
       try {
         next = await createDeploymentSettings({ path: configPath, approvedInstance: draft.instance, approvedProjects: draft.projects })
           .replace(body.digest, text);
-      } catch (error) { fail(error?.message === 'STALE_SETTINGS' ? 'STALE_SETTINGS' : 'CONFIG_UNREADABLE'); }
-      // 3. One store write: staged tokens, secrets of removed accounts, and
-      //    verification that no longer describes the account (other address or
-      //    projects). A failure here is reported, never shown as saved.
-      const instanceChanged = previous.instance !== draft.instance;
+      } catch (error) {
+        fail(error?.message === 'STALE_SETTINGS' ? 'STALE_SETTINGS' : 'CONFIG_UNREADABLE');
+      }
+      // 3. One atomic store commit: staged tokens, removed account refs (including
+      //    all old refs when instance changed), and stale verification invalidation.
       const stale = accounts.filter((a) => {
         const before = previous.accounts.find((p) => p.uf.toUpperCase() === a.uf.toUpperCase());
         return instanceChanged || !before || before.projects.length !== a.projects.length || !before.projects.every((p) => a.projects.includes(p));
@@ -188,6 +194,7 @@ export function createConfigEndpoint({ configPath, store, verify } = {}) {
     const config = await current(body.digest);
     let token = draft.token;
     if (token === undefined) {
+      if (draft.instance !== config.instance) fail('TOKEN_REQUIRED_FOR_NEW_INSTANCE');
       const source = (draft.credentialUf ?? body.uf).toUpperCase();
       const account = config.accounts.find((a) => a.uf.toUpperCase() === source);
       if (!account) fail('ACCOUNT_NOT_FOUND');

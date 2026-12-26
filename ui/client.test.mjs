@@ -11,7 +11,7 @@ const snapshot = { configured: true, path: 'C:/cfg/jira.json', digest: 'a'.repea
     { uf: 'writer-a', enabled: true, projects: ['DEMO'], hasToken: true, verification: null },
     { uf: 'writer-b', enabled: false, projects: ['DEMO2'], hasToken: false, verification: null }] };
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
-const TOOL_KEYS = ['jira_preview_worklogs', 'jira_commit', 'jira_receipt', 'jira_reconcile'];
+const TOOL_KEYS = ['jira_plan', 'jira_commit'];
 const SUBTITLE = '为同事快速维护jira任务和log，减轻维护台账工作。';
 
 function boot({ failFetch = false, data = snapshot } = {}) {
@@ -265,8 +265,8 @@ test('inline validation refuses a bad address, an empty project list and an over
   const client = boot();
   client.page();
   await settle(client);
-  const hint = '请输入 Jira 的 HTTPS 基础地址，可带部署路径，例如 https://portal.corp.com/jira。';
-  field(client.page(), 'Jira 地址').props.onChange({ target: { value: 'http://bad.example.com' } });
+  const hint = '请输入 Jira 的基础地址（https:// 或内网 http://），可带部署路径，例如 https://portal.corp.com/jira。';
+  field(client.page(), 'Jira 地址').props.onChange({ target: { value: 'ftp://bad.example.com' } });
   let page = client.page();
   assert.equal(button(page, '保存更改')[0].props.disabled, false);
   submit(page);
@@ -440,7 +440,7 @@ test('a Host refusal is explained in Chinese; an unreachable endpoint shows no f
   field(rejected.page(), 'Jira 地址').props.onChange({ target: { value: 'https://reject.invalid' } });
   submit(rejected.page());
   const page = await settle(rejected);
-  assert.ok(words(page).includes('HTTPS 基础地址'), 'the Host reason is shown in the page language');
+  assert.ok(words(page).includes('基础地址'), 'the Host reason is shown in the page language');
 
   const offline = boot({ failFetch: true });
   offline.page();
@@ -524,7 +524,7 @@ test('the ledger view renders real worklog batches, warnings and approvals, and 
         before: { id: '7', start_time: '09:00', seconds: 1800 }, seconds: 3600, worklogId: '7', comment: '旧备注',
         estimate: 'leave', state: 'pending', reason: null, createdId: null }] };
   const result = (value) => ({ phase: 'result', block: { content: [{ type: 'text', text: JSON.stringify(value) }] } });
-  const preview = client.view('jira_preview_worklogs', result(batch));
+  const preview = client.view('jira_plan', result(batch));
   assert.equal(nodes(preview, 'table').length, 1);
   assert.ok(nodes(preview, 'td').some((n) => n.children[0] === '<b>text</b>'), 'comment is rendered as text');
   assert.equal(nodes(preview, 'b').length, 0, 'markup in comments is never parsed');
@@ -535,12 +535,12 @@ test('the ledger view renders real worklog batches, warnings and approvals, and 
   }
   const completed = { ...batch, status: 'completed', approval: { outcome: 'allowed-once', at: 2 },
     rows: [{ ...batch.rows[0], state: 'verified', createdId: '99' }] };
-  const receipt = client.view('jira_receipt', result(completed));
+  const receipt = client.view('jira_commit', result(completed));
   assert.ok(words(receipt).includes('已完成') && words(receipt).includes('已核实') && words(receipt).includes('已允许一次'));
   assert.deepEqual(badges(receipt).map(([label, tone]) => [label, tone]), [['已完成', 'good'], ['已核实', 'good']]);
   for (const bad of [result({ ...batch, synthetic: true }), result({ ...batch, rows: [null] }),
     { phase: 'result', block: { isError: true } }, { phase: 'start' },
     { phase: 'result', block: { content: [{ type: 'text', text: 'malformed{' }] } }]) {
-    assert.equal(nodes(client.view('jira_preview_worklogs', bad), 'table').length, 0);
+    assert.equal(nodes(client.view('jira_plan', bad), 'table').length, 0);
   }
 });

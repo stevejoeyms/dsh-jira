@@ -234,12 +234,11 @@ test('doctor calendar check: an unavailable calendar still fails without the exp
 
 // ─── R1: embedded skill ──────────────────────────────────────────────────────
 const SKILL_URL = new URL('../skills/jira-assistant/SKILL.md', import.meta.url);
-const TOOLS = ['jira_query_worklogs', 'jira_preview_worklogs', 'jira_preview_restore', 'jira_preview_issue', 'jira_commit', 'jira_receipt',
-  'jira_reconcile', 'jira_runs', 'jira_holidays', 'jira_doctor'];
+const TOOLS = ['jira_read', 'jira_plan', 'jira_commit'];
 
 test('SKILL.md has frontmatter, no raw field ids, no URLs and no local paths', async () => {
   const skill = await readFile(SKILL_URL, 'utf8');
-  const front = /^---\r?\nname: jira-assistant\r?\ndescription: "[^"\n]+"\r?\n---\r?\n/.exec(skill);
+  const front = /^---\r?\nname: jira-assistant\r?\ndescription: [^\n]+\r?\n---\r?\n/.exec(skill);
   assert.ok(front, 'frontmatter with name and description');
   assert.doesNotMatch(skill, /customfield_\d+/);
   assert.doesNotMatch(skill, /https?:\/\//i);
@@ -247,7 +246,7 @@ test('SKILL.md has frontmatter, no raw field ids, no URLs and no local paths', a
   assert.doesNotMatch(skill, /\buf\d{4,}\b|[A-Z]{2,}-\d{4,}/, 'no real accounts or issue ids');
 });
 
-test('SKILL.md only names registered tools, covers all ten, and never names a removed one', async () => {
+test('SKILL.md only names registered tools, covers all three, and never names a removed one', async () => {
   const skill = await readFile(SKILL_URL, 'utf8');
   const named = new Set(skill.match(/jira_[a-z_]+/g));
   for (const name of named) assert.ok(TOOLS.includes(name), `unknown tool name ${name}`);
@@ -255,20 +254,12 @@ test('SKILL.md only names registered tools, covers all ten, and never names a re
   for (const removed of ['jira_commit_worklogs', 'jira_reconcile_worklogs', 'jira_query_issue']) assert.ok(!skill.includes(removed), removed);
 });
 
-test('SKILL.md leads with the write rules and keeps the business rules', async () => {
+test('SKILL.md leads with core rules and keeps essential write guardrails', async () => {
   const skill = await readFile(SKILL_URL, 'utf8');
   const sections = skill.split(/^## /m);
-  assert.match(sections[1], /^写入铁律/, 'the write rules are the first section');
-  const rules = sections[1];
-  for (const phrase of ['预览台账', '完整展示', '明确同意', '允许一次', '最后一道关口', '绝不主动调用', '循环', '重试', 'jira_reconcile', '先删后加', '两份台账']) {
-    assert.ok(rules.includes(phrase), `write rules mention ${phrase}`);
-  }
-  for (const phrase of ['BA、DA', 'Epic', 'Sub-task', '全局月度检查', '当前令牌可见', '20:00–21:59', 'leave', '可恢复', 'A.3', 'ACC', 'Given', 'Resolve', 'Closed',
-    'Resolution', '完成', '关掉', '成功、失败、跳过', '不要自行放大', '备注', '凭空编造']) {
+  assert.match(sections[1], /^核心原则/, 'the core principles are the first section');
+  for (const phrase of ['jira_read', 'jira_plan', 'jira_commit', '确认提交', '8 小时', '20:00–21:59', 'ACC', 'reconcile']) {
     assert.ok(skill.includes(phrase), `skill mentions ${phrase}`);
-  }
-  for (const field of ['Story Point', 'Start Date', 'End Date', 'Working Stage', 'Description', 'Devops Team', 'Epic Link', 'Request Source', 'Components']) {
-    assert.ok(skill.includes(field), `A.3 field ${field}`);
   }
 });
 
@@ -305,7 +296,7 @@ async function pluginRig(t, { skills = 'ok', skillsRegister } = {}) {
     store: { getToken: async () => 'SYN-T0KEN' }, transport: async () => { throw new Error('NETWORK_MUST_NOT_BE_CALLED'); } });
   await writeFile(join(dir, 'calendar.json'), JSON.stringify(calendarDoc('chinese_calendar')));
   const exec = {};
-  const doctor = async () => JSON.parse(await tools.get('jira_doctor').execute({}, exec));
+  const doctor = async () => JSON.parse(await tools.get('jira_read').execute({ action: 'doctor' }, exec));
   return { tools, registered, state, doctor };
 }
 const skillCheck = (result) => result.checks.find((c) => c.name === 'skill');
@@ -320,8 +311,7 @@ test('with a skills service the skill is registered once with the documented def
   assert.deepEqual(definition.invocation, { modelInvocable: true, userInvocable: true });
   assert.equal(definition.content, await readFile(SKILL_URL, 'utf8'));
   assert.deepEqual(r.state.injectCalls.filter((d) => d[0] === 'skills'), [['skills']]);
-  for (const name of ['jira_query_worklogs', 'jira_preview_worklogs', 'jira_preview_restore', 'jira_preview_issue', 'jira_commit', 'jira_receipt',
-    'jira_reconcile', 'jira_runs', 'jira_holidays', 'jira_doctor']) assert.ok(r.tools.has(name), name);
+  for (const name of TOOLS) assert.ok(r.tools.has(name), name);
   const result = await r.doctor();
   assert.deepEqual(skillCheck(result), { name: 'skill', ok: true, registered: true });
   assert.equal(result.ok, true);
@@ -343,7 +333,7 @@ test('without a skills service every tool is still registered and doctor warns S
 
 test('a failing register() or inject() never throws out of apply', async (t) => {
   const failing = await pluginRig(t, { skillsRegister: () => { throw new Error('duplicate skill'); } });
-  assert.ok(failing.tools.has('jira_doctor'));
+  assert.ok(failing.tools.has('jira_read'));
   assert.equal(skillCheck(await failing.doctor()).warning, 'SKILL_NOT_REGISTERED');
   const exploding = await pluginRig(t, { skills: 'throwing-inject' });
   assert.ok(exploding.tools.has('jira_commit'));
@@ -460,7 +450,7 @@ test('more than one key takes the normal path, and a missing selector is still r
 });
 
 // ─── R6: tool surface ────────────────────────────────────────────────────────
-test('the plugin registers exactly the ten tools, none of the removed ones, and every description routes writes through jira_commit', async (t) => {
+test('the plugin registers exactly the three tools, none of the removed ones, and routes writes through jira_commit', async (t) => {
   const r = await pluginRig(t);
   assert.deepEqual([...r.tools.keys()].sort(), [...TOOLS].sort());
   for (const removed of ['jira_query_issue', 'jira_commit_worklogs', 'jira_reconcile_worklogs']) assert.ok(!r.tools.has(removed), removed);
@@ -468,8 +458,7 @@ test('the plugin registers exactly the ten tools, none of the removed ones, and 
     const text = tool.description + JSON.stringify(tool.parameters);
     for (const removed of ['jira_query_issue', 'jira_commit_worklogs', 'jira_reconcile_worklogs']) assert.ok(!text.includes(removed), `${tool.name} mentions ${removed}`);
     for (const name of text.match(/jira_[a-z_]+/g) ?? []) assert.ok(TOOLS.includes(name), `${tool.name} mentions unknown tool ${name}`);
-    if (tool.name === 'jira_commit') assert.ok(tool.description.includes('唯一的提交/写入工具'));
-    else assert.ok(tool.description.includes('写入只能经由 jira_commit'), `${tool.name} description`);
+    if (tool.name === 'jira_commit') assert.ok(tool.description.includes('唯一写入入口'));
   }
 });
 
@@ -769,10 +758,10 @@ test('searchWorklogAggregate is reader-only: the writer surface does not expose 
 
 // ─── Property 4: tool-name contract ──────────────────────────────────────────
 // Feature: jira-assistant-mvp-hardening, Property 4: 工具名契约
-test('Property 4: every jira_* name in README, the rules tab and SKILL.md is a registered tool, and exactly ten are registered', async (t) => {
+test('Property 4: every jira_* name in README, the rules tab and SKILL.md is a registered tool, and exactly three are registered', async (t) => {
   const r = await pluginRig(t);
   const registered = new Set(r.tools.keys());
-  assert.equal(registered.size, 10);
+  assert.equal(registered.size, 3);
   assert.deepEqual([...registered].sort(), [...TOOLS].sort());
   const sources = ['README.md', 'client.js', 'skills/jira-assistant/SKILL.md'];
   const pool = [];

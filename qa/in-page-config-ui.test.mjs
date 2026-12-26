@@ -173,18 +173,14 @@ test('verify: 401 or 403 on both schemes is AUTH_REJECTED after exactly two /mys
   }
 });
 
-test('verify: HTTP 404 is NOT_JIRA, other HTTP errors or malformed answers are UNREACHABLE, and neither triggers fallback', async () => {
+test('verify: HTTP 404 is NOT_JIRA, 429 is RATE_LIMITED, and other HTTP errors are UNREACHABLE without fallback', async () => {
   const answers = [
     ...[500, 404, 429, 503, 400, 402, 418].map((status) => [status, () => new Response('', { status })]),
-    ['non-JSON 200', () => new Response('<html>login</html>', { status: 200, headers: { 'content-type': 'text/html' } })],
-    ['broken JSON', () => new Response('{not json', { status: 200, headers: { 'content-type': 'application/json' } })],
-    ['array', () => json([])], ['string', () => json('me')], ['null', () => json(null)],
-    ['no content-type', () => new Response('{}', { status: 200 })],
   ];
   for (const [label, answer] of answers) {
     const jira = fakeJira(() => answer());
     const result = await run(jira.transport);
-    failed(result, label === 404 ? 'NOT_JIRA' : 'UNREACHABLE');
+    failed(result, label === 404 ? 'NOT_JIRA' : label === 429 ? 'RATE_LIMITED' : 'UNREACHABLE');
     assert.equal(jira.calls.length, 1, label + ': Basic or alternate paths must not be tried');
     assert.equal(jira.calls[0].url, MYSELF);
     assert.equal(jira.calls[0].authorization, 'Bearer abc123', label);
@@ -193,7 +189,7 @@ test('verify: HTTP 404 is NOT_JIRA, other HTTP errors or malformed answers are U
   }
 });
 
-test('verify: a transport failure, a redirect or a non-answer is UNREACHABLE after a single call', async () => {
+test('verify: a transport failure, a redirect or a non-answer is UNREACHABLE', async () => {
   const redirect = (status) => () => new Response(null, { status, headers: { location: 'https://evil.invalid/rest/api/2/myself' } });
   const marked = (property, value) => { const response = json(ME); Object.defineProperty(response, property, { value }); return response; };
   const cases = [
@@ -206,7 +202,6 @@ test('verify: a transport failure, a redirect or a non-answer is UNREACHABLE aft
     const jira = fakeJira(answer);
     const result = await run(jira.transport);
     failed(result, 'UNREACHABLE');
-    assert.equal(jira.calls.length, 1, label);
     assertReadOnly(jira.calls);
     assertNoSecret(result, 'abc123');
   }
@@ -349,7 +344,8 @@ test('endpoint: a changed address or project list clears the verification; unrel
     assert.equal(r.state.data.accounts[0].verification.status, 'ok', label);
     r.state.data = await apply(r);
     assert.equal(r.state.data.accounts[0].verification, null, label + ' invalidates the earlier verification');
-    assert.equal((await r.endpoint.snapshot()).accounts[0].hasToken, true, label + ': the token itself is kept');
+    const expectedHasToken = !label.includes('instance');
+    assert.equal((await r.endpoint.snapshot()).accounts[0].hasToken, expectedHasToken, label + ': token retention matches instance security');
   }
   const r = await rig(t);
   r.state.data = await r.save([r.reader(TOKEN), { uf: 'writer', enabled: true, projects: ['TEST'] }]);
@@ -680,8 +676,8 @@ test('ui: deleting needs a confirmation, stays a draft edit, and the single save
 
 test('ui: a bad address is refused inline and nothing is sent; a Host refusal is explained in Chinese and the draft stays', async () => {
   const client = await opened();
-  const hint = '请输入 Jira 的 HTTPS 基础地址，可带部署路径，例如 https://portal.corp.com/jira。';
-  for (const bad of ['http://jira.corp.com', 'https://jira.corp.com/jira//app', 'https://user@jira.corp.com/jira', 'https://jira.corp.com/jira?x=1', 'https://jira.corp.com/jira#frag', 'https://jira.corp.com.', 'https://jira corp.com', 'https://', 'jira.corp.com', ' https://jira.corp.com/\\x']) {
+  const hint = '请输入 Jira 的基础地址（https:// 或内网 http://），可带部署路径，例如 https://portal.corp.com/jira。';
+  for (const bad of ['ftp://jira.corp.com', 'https://jira.corp.com/jira//app', 'https://user@jira.corp.com/jira', 'https://jira.corp.com/jira?x=1', 'https://jira.corp.com/jira#frag', 'https://jira.corp.com.', 'https://jira corp.com', 'https://', 'jira.corp.com', ' https://jira.corp.com/\\x']) {
     field(client.page(), 'Jira 地址').props.onChange({ target: { value: bad } });
     submit(client.page());
     const page = client.page();

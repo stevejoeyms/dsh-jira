@@ -189,12 +189,11 @@ const block = (name) => {
 };
 
 test('declared tool parameters cover the capabilities the services implement', () => {
-  const worklogs = block('jira_preview_worklogs');
-  for (const needle of ['"op":"delete"', '"start":"YYYY-MM-DD"', 'actuals', 'allowWeekdayFallback']) {
-    assert.ok(worklogs.includes(needle), 'jira_preview_worklogs must document ' + needle);
+  const plan = block('jira_plan');
+  for (const needle of ['worklog', 'restore', 'create', 'clone', 'update', 'transition', 'acc', 'comment', 'allowWeekdayFallback']) {
+    assert.ok(plan.includes(needle), 'jira_plan must document ' + needle);
   }
-  const issue = block('jira_preview_issue');
   for (const key of ['count:', 'sources:', 'estimate:', 'items:', 'issues:', 'useChain:', 'keys:', 'epics:', 'jql:', 'project:', 'extraJql:']) {
-    assert.ok(issue.includes('\n      ' + key), 'jira_preview_issue must declare ' + key);
+    assert.ok(plan.includes('\n      ' + key), 'jira_plan must declare ' + key);
   }
 });

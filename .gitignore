@@ -17,3 +17,4 @@ CHANGES-*.diff
 # Local install backups/staging (never public)
 .install-backup-*/
 .install-stage-*/
+*.secrets.json.key

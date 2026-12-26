@@ -7,28 +7,30 @@ window.__ModuleLoader__.load({
     const { createElement: h, useState, useEffect } = require('react');
     const PANEL_ID = 'jira-assistant';
     const ENDPOINT = '/jira-assistant/config';
-    const TOOL_KEYS = ['jira_preview_worklogs', 'jira_commit', 'jira_receipt', 'jira_reconcile'];
-    const UF_OK = /^[A-Za-z0-9_-]{1,64}$/;
-    const PROJECT_OK = /^[A-Z][A-Z0-9]{0,31}$/;
-    const INSTANCE_HINT = '请输入 Jira 的 HTTPS 基础地址，可带部署路径，例如 https://portal.corp.com/jira。';
+    const RPC_METHOD = 'jira-assistant/config';
+    const TOOL_KEYS = ['jira_plan', 'jira_commit'];
+    const UF_OK = /^[A-Za-z0-9_.@-]{1,64}$/;
+    const PROJECT_OK = /^[A-Z][A-Z0-9_]{0,31}$/;
+    const INSTANCE_HINT = '请输入 Jira 的基础地址（https:// 或内网 http://），可带部署路径，例如 https://portal.corp.com/jira。';
     const normalizeInstance = (value) => {
       const text = value.trim();
-      const parts = /^https:\/\/([A-Za-z0-9.\[\]:-]+)((?:\/[A-Za-z0-9._~-]+)*)(\/?)$/.exec(text);
+      const parts = /^(https?):\/\/([A-Za-z0-9.\[\]:-]+)((?:\/[A-Za-z0-9._~-]+)*)(\/?)$/.exec(text);
       if (text.length > 2048 || parts?.[0] !== text) return null;
       try {
         const url = new URL(text);
-        if (url.hostname.endsWith('.') || url.pathname !== (parts[2] + parts[3] || '/')) return null;
-        return url.origin + parts[2];
+        if (url.hostname.endsWith('.') || url.pathname !== (parts[3] + parts[4] || '/')) return null;
+        return url.origin + parts[3];
       } catch { return null; }
     };
     const REASONS = {
-      INVALID_INSTANCE: INSTANCE_HINT, INVALID_PROJECTS: '项目 key 需为大写字母开头，如 DEMO。',
-      INVALID_UF: '账号格式不正确（字母、数字、下划线、短横线）。', DUPLICATE_UF: '该账号已存在。',
+      INVALID_INSTANCE: INSTANCE_HINT, INVALID_PROJECTS: '项目 key 需为大写字母开头（可含数字和下划线），如 DEMO 或 AI_QC。',
+      INVALID_UF: '账号格式不正确（允许字母、数字、点、@、下划线、短横线）。', DUPLICATE_UF: '该账号已存在。',
       INVALID_ENABLED: '启用状态不正确。', INVALID_TOKEN: '令牌不能为空、含空格或超过 1024 个字符。',
     };
     const EXPLAIN = {
       STALE_SETTINGS: '配置已在别处更新，已重新读取，请再试一次。', TOKEN_MISSING: '该账号还没有设置令牌。',
-      SECRETS_UNAVAILABLE: '本机无法加解密令牌，请重新输入；若仍失败，请检查 Windows 账户加密组件。', ACCOUNT_NOT_FOUND: '账号已不存在，请刷新。',
+      TOKEN_REQUIRED_FOR_NEW_INSTANCE: '修改 Jira 地址后，请重新输入新实例的令牌再验证或保存（不能复用旧地址的令牌）。',
+      SECRETS_UNAVAILABLE: '本机无法加解密令牌，请重新输入并重试。', ACCOUNT_NOT_FOUND: '账号已不存在，请刷新。',
       CONFIG_UNREADABLE: '配置文件无法读取。', CROSS_SITE_REQUEST: '请求来源被拒绝，请刷新页面。',
       FORBIDDEN: '当前会话无权管理此配置（仅限本机所有者）。',
       STORE_UNAVAILABLE: '账号配置已写入，但令牌未能保存，请重新编辑该账号并输入令牌。',
@@ -39,10 +41,15 @@ window.__ModuleLoader__.load({
     const RELOAD = new Set(['STALE_SETTINGS', 'STORE_UNAVAILABLE', 'STORE_CORRUPT', 'STORE_UNREADABLE']);
     const REASON_TEXT = {
       IDENTITY_MISMATCH: 'Jira 返回的账号与配置的 UF 不一致，或该账号未启用。请确认 UF 就是 Jira 用户名（不区分大小写）。',
-      AUTH_REJECTED: 'Jira 拒绝了该凭据。请填写 Jira 个人访问令牌（Personal Access Token，在 Jira 个人资料中生成），不要填登录密码；令牌失效或已过期也会如此。',
+      AUTH_REJECTED: 'Jira 拒绝了该凭据。请填写 Jira 个人访问令牌（Personal Access Token，在 Jira 个人资料中生成），或确认凭据未过期。',
       BAD_INSTANCE: '该 Jira 地址无法用于连接，请检查地址。',
       NOT_JIRA: 'Jira 接口返回 HTTP 404。请核对 Jira 基础地址；如果 Jira 部署在 /jira 下，地址末尾需要加上 /jira。',
-      UNREACHABLE: '无法连接 Jira，请检查地址、网络或证书。',
+      TLS_ERROR: 'HTTPS 证书校验失败（常见于内网自签证书），请确认系统已信任该证书或使用正确的内网地址。',
+      DNS_ERROR: '域名无法解析，请检查 Jira 地址或是否已连接公司内网/VPN。',
+      CONNECTION_REFUSED: '目标端口拒绝连接，请检查 Jira 地址和端口是否正确。',
+      TIMEOUT: '连接 Jira 超时，请检查网络或 VPN 状态。',
+      RATE_LIMITED: 'Jira 返回限流（HTTP 429），请稍后再试。',
+      UNREACHABLE: '无法连接 Jira，请检查地址、网络、SSO 跳转或证书。',
     };
     const clock = (ms) => new Date(ms).toLocaleString('zh-CN', { hour12: false });
     const RULES = [
@@ -192,6 +199,8 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M4 6h16M4 12h10M4 18h13' }));
     }
 
+    let rpcClient = null;
+
     function AccountTab() {
       const [state, setState] = useState({ status: 'loading' });
       const [form, setForm] = useState(null);
@@ -201,6 +210,7 @@ window.__ModuleLoader__.load({
       const [confirmDelete, setConfirmDelete] = useState(null);
 
       function applySnapshot(data) {
+        if (!data || typeof data !== 'object') { setState({ status: 'unavailable', code: 'INVALID_RESPONSE' }); return; }
         setState({ status: 'ready', data });
         setForm(data?.configured === true ? fromServer(data) : null);
       }
@@ -214,17 +224,33 @@ window.__ModuleLoader__.load({
           }) };
         });
       }
+      async function callRpc(payload) {
+        const res = await rpcClient.call('/api', RPC_METHOD, payload);
+        if (res && typeof res === 'object' && 'ok' in res) {
+          if (res.ok) return res.value;
+          const code = res.error?.code || 'REQUEST_REJECTED';
+          throw Object.assign(new Error(code), { data: { error: code, ...(res.error?.details ?? {}) } });
+        }
+        return res;
+      }
       async function load() {
         setState({ status: 'loading' });
         try {
+          if (rpcClient) {
+            applySnapshot(await callRpc({ action: 'snapshot' }));
+            return;
+          }
           const response = await fetch(ENDPOINT, { headers: { accept: 'application/json' }, credentials: 'same-origin' });
           if (!response.ok) throw new Error('HTTP_' + response.status);
-          applySnapshot(await response.json());
-        } catch (error) { setState({ status: 'unavailable', code: /^HTTP_\d+$/.test(error?.message ?? '') ? error.message : '' }); }
+          const json = await response.json().catch(() => null);
+          if (!json || typeof json !== 'object') throw new Error('INVALID_RESPONSE');
+          applySnapshot(json);
+        } catch (error) { setState({ status: 'unavailable', code: /^(?:HTTP_\d+|INVALID_RESPONSE)$/.test(error?.message ?? '') ? error.message : '' }); }
       }
       useEffect(() => { void load(); }, []);
 
       async function post(body) {
+        if (rpcClient) return callRpc(body);
         const response = await fetch(ENDPOINT, { method: 'POST', credentials: 'same-origin',
           headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         const data = await response.json().catch(() => ({}));
@@ -272,12 +298,13 @@ window.__ModuleLoader__.load({
         const instance = normalizeInstance(form.instance);
         if (!instance) return { error: INSTANCE_HINT };
         const uf = row.uf.trim();
-        if (!UF_OK.test(uf)) return { error: '账号只允许字母、数字、下划线和短横线，长度 1–64。' };
+        if (!UF_OK.test(uf)) return { error: '账号允许字母、数字、点、@、下划线和短横线，长度 1–64。' };
         const projects = form.projects.filter((p) => row.projects.includes(p));
         if (!projects.length) return { error: '账号 ' + uf + ' 至少选择一个允许项目。' };
-        if (row.token.length > 1024) return { error: '令牌过长（最多 1024 个字符）。' };
-        if (/\s/.test(row.token)) return { error: '令牌或密码不能包含空格。' };
-        return { uf, draft: { instance, projects, ...(row.token ? { token: row.token } : {}),
+        const token = row.token.trim();
+        if (token.length > 1024) return { error: '令牌过长（最多 1024 个字符）。' };
+        if (/\s/.test(token)) return { error: '令牌或密码不能包含空格。' };
+        return { uf, draft: { instance, projects, ...(token ? { token } : {}),
           ...(row.original ? { credentialUf: row.original } : {}) } };
       }
 
@@ -288,7 +315,7 @@ window.__ModuleLoader__.load({
       }
       function addScopeProject() {
         const p = form.projectInput.trim().toUpperCase();
-        if (!PROJECT_OK.test(p)) { setNotice({ tone: 'bad', text: '项目 key 需以大写字母开头，仅含大写字母和数字。' }); return; }
+        if (!PROJECT_OK.test(p)) { setNotice({ tone: 'bad', text: '项目 key 需以大写字母开头，仅含大写字母、数字和下划线。' }); return; }
         setNotice(null);
         patchField({ projectInput: '', projects: form.projects.includes(p) ? form.projects : [...form.projects, p] });
       }
@@ -319,15 +346,16 @@ window.__ModuleLoader__.load({
         const accounts = [];
         for (const row of form.accounts) {
           const uf = row.uf.trim();
-          if (!UF_OK.test(uf)) { setNotice({ tone: 'bad', text: '账号只允许字母、数字、下划线和短横线，长度 1–64。' }); return; }
+          if (!UF_OK.test(uf)) { setNotice({ tone: 'bad', text: '账号允许字母、数字、点、@、下划线和短横线，长度 1–64。' }); return; }
           const upper = uf.toUpperCase();
           if (seen.has(upper)) { setNotice({ tone: 'bad', text: '账号 UF 不能重复（不区分大小写）。' }); return; }
           seen.add(upper);
           const projects = form.projects.filter((p) => row.projects.includes(p));
           if (!projects.length) { setNotice({ tone: 'bad', text: '账号 ' + uf + ' 至少选择一个允许项目。' }); return; }
-          if (row.token.length > 1024) { setNotice({ tone: 'bad', text: '令牌过长（最多 1024 个字符）。' }); return; }
-          if (/\s/.test(row.token)) { setNotice({ tone: 'bad', text: '令牌或密码不能包含空格。' }); return; }
-          accounts.push({ uf, enabled: row.enabled, projects, ...(row.token ? { token: row.token } : {}) });
+          const token = row.token.trim();
+          if (token.length > 1024) { setNotice({ tone: 'bad', text: '令牌过长（最多 1024 个字符）。' }); return; }
+          if (/\s/.test(token)) { setNotice({ tone: 'bad', text: '令牌或密码不能包含空格。' }); return; }
+          accounts.push({ uf, enabled: row.enabled, projects, ...(token ? { token } : {}) });
         }
         setBusy(true);
         try {
@@ -501,6 +529,11 @@ window.__ModuleLoader__.load({
         h('div', { hidden: tab !== 'rules' }, h(RulesTab)));
     }
 
+    const VALID_OPS = new Set(['add', 'adjust', 'delete', 'create', 'clone', 'update', 'acc', 'transition', 'comment']);
+    const OP_TEXT = {
+      add: '新增工时', adjust: '调整工时', delete: '删除工时', create: '新建工单',
+      clone: '克隆工单', update: '修改工单', acc: '验收清单', transition: '状态流转', comment: '添加评论',
+    };
     function readBatch(block) {
       if (block?.isError || !Array.isArray(block?.content) || block.content.length !== 1) return null;
       const [item] = block.content;
@@ -509,8 +542,8 @@ window.__ModuleLoader__.load({
         const data = JSON.parse(item.text);
         if (data?.synthetic !== false || typeof data.batchId !== 'string' || typeof data.digest !== 'string' ||
           !Array.isArray(data.rows) || data.rows.length > 100 ||
-          !data.rows.every((row) => row && ['add', 'adjust'].includes(row.op) && typeof row.uf === 'string' &&
-            typeof row.issue === 'string' && Number.isSafeInteger(row.seconds) && row.seconds > 0 && typeof row.state === 'string')) return null;
+          !data.rows.every((row) => row && VALID_OPS.has(row.op) && typeof row.uf === 'string' && typeof row.state === 'string' &&
+            (!['add', 'adjust'].includes(row.op) || (Number.isSafeInteger(row.seconds) && row.seconds > 0)))) return null;
         return data;
       } catch { return null; }
     }
@@ -529,45 +562,69 @@ window.__ModuleLoader__.load({
     const APPROVAL = { 'allowed-once': '已允许一次', rejected: '已拒绝', cancelled: '已取消', unavailable: '审批不可用' };
 
     function LedgerView({ phase, block }) {
-      if (phase !== 'result') return h('p', { className: 'ja-ledger ja-meta', role: 'status' }, '正在准备 Jira 工时台账…');
+      if (phase !== 'result') return h('p', { className: 'ja-ledger ja-meta', role: 'status' }, '正在准备 Jira 台账…');
       const data = readBatch(block);
       if (!data) return h('p', { className: 'ja-ledger ja-meta', role: 'status' }, block?.isError ? 'Jira 台账工具未能完成。' : '返回结果不符合台账格式，未渲染。');
+      const isIssue = data.rows.some((r) => ['create', 'clone', 'update', 'acc', 'transition', 'comment'].includes(r.op));
       const status = BATCH_STATUS[data.status] || printable(data.status);
       const tone = data.status === 'completed' ? 'good' : ['paused', 'preview', 'reconciled'].includes(data.status) ? 'warn'
         : ['rejected', 'cancelled', 'unavailable', 'expired', 'stale'].includes(data.status) ? 'muted' : 'warn';
-      const headers = ['#', '操作', '账号', '工单', '业务日期', '开始时间（原 → 拟）', '时长（原 → 拟）', 'Worklog ID', '备注', '状态'];
+      const headers = isIssue
+        ? ['#', '操作', '账号', '目标', '变更内容', '状态']
+        : ['#', '操作', '账号', '工单', '业务日期', '开始时间（原 → 拟）', '时长（原 → 拟）', 'Worklog ID', '备注', '状态'];
       const warnings = Array.isArray(data.warnings) ? data.warnings : [];
       const approval = data.approval && typeof data.approval === 'object' ? data.approval : null;
-      return h('section', { className: 'ja ja-ledger', 'aria-label': 'Jira 工时台账' },
+      const describeIssueRow = (row) => {
+        if (row.op === 'create') return '新建 [' + printable(row.targetProject) + '] ' + printable(row.payload?.summary);
+        if (row.op === 'clone') return '克隆 ' + printable(row.source) + ' → ' + printable(row.targetProject) + '：' + printable(row.payload?.summary);
+        if (row.op === 'update') return '修改字段：' + Object.keys(row.payload ?? {}).join(', ');
+        if (row.op === 'transition') return printable(row.fromName) + ' → ' + printable(row.toName) + (row.resolution ? '（' + row.resolution + '）' : '');
+        if (row.op === 'acc') return '验收清单更新（' + (Array.isArray(row.after) ? row.after.filter((i) => !i.isHeader && i.checked).length : 0) + ' 项已勾选）';
+        if (row.op === 'comment') return '评论：' + printable(row.body).slice(0, 100);
+        return printable(row.op);
+      };
+      return h('section', { className: 'ja ja-ledger', 'aria-label': isIssue ? 'Jira 工单台账' : 'Jira 工时台账' },
         h('style', null, CSS),
         h('div', { className: 'ja-card' },
           h('div', { className: 'ja-head' },
-            h('h2', null, 'Jira 工时台账'),
+            h('h2', null, isIssue ? 'Jira 工单台账' : 'Jira 工时台账'),
             h('span', { className: 'ja-badge', 'data-tone': tone }, status)),
-          h('p', { className: 'ja-desc' }, '业务时区：' + printable(data.zone) + '；共 ' + data.rows.length + ' 行；剩余估时不变。'),
+          h('p', { className: 'ja-desc' }, '业务时区：' + printable(data.zone) + '；共 ' + data.rows.length + ' 行' + (isIssue ? '。' : '；剩余估时不变。')),
           warnings.map((code) => h('p', { key: code, className: 'ja-banner' }, WARNINGS[code] || printable(code))),
-          data.rows.length ? h('div', { className: 'ja-wide', tabIndex: 0, role: 'region', 'aria-label': '工时行' },
+          data.rows.length ? h('div', { className: 'ja-wide', tabIndex: 0, role: 'region', 'aria-label': isIssue ? '工单行' : '工时行' },
             h('table', null,
               h('thead', null, h('tr', null, headers.map((label) => h('th', { key: label, scope: 'col' }, label)))),
               h('tbody', null, data.rows.map((row, i) => {
                 const [stateLabel, stateTone] = ROW_STATE[row.state] || [printable(row.state), 'muted'];
+                if (isIssue) {
+                  return h('tr', { key: i },
+                    h('td', null, printable(row.n ?? i + 1)),
+                    h('td', null, OP_TEXT[row.op] || printable(row.op)),
+                    h('td', null, printable(row.uf)),
+                    h('td', null, printable(row.createdKey ?? (row.issue && row.issue !== '(new)' ? row.issue : row.targetProject))),
+                    h('td', null, describeIssueRow(row)),
+                    h('td', null,
+                      h('span', { className: 'ja-badge', 'data-tone': stateTone }, stateLabel),
+                      row.reason ? h('div', { className: 'ja-evidence' }, row.reason) : null));
+                }
                 const start = row.op === 'adjust' && row.before ? printable(row.before.start_time) + ' → ' + printable(row.start_time) : printable(row.start_time);
-                const span = row.op === 'adjust' && row.before ? duration(row.before.seconds) + ' → ' + duration(row.seconds) : duration(row.seconds);
+                const span = row.op === 'adjust' && row.before ? duration(row.before.seconds) + ' → ' + duration(row.seconds)
+                  : row.op === 'delete' ? duration(row.before?.seconds ?? row.seconds) + ' → 删除' : duration(row.seconds);
                 const id = row.worklogId ?? row.before?.id ?? '—';
                 return h('tr', { key: i },
                   h('td', null, printable(row.n ?? i + 1)),
-                  h('td', null, row.op === 'add' ? '新增' : '调整'),
+                  h('td', null, row.restore ? '恢复工时' : (OP_TEXT[row.op] || printable(row.op))),
                   h('td', null, printable(row.uf)),
                   h('td', null, printable(row.issue)),
                   h('td', null, printable(row.day)),
                   h('td', null, start),
                   h('td', null, span),
                   h('td', null, printable(id)),
-                  h('td', null, printable(row.comment)),
+                  h('td', null, printable(row.comment ?? row.before?.comment)),
                   h('td', null,
                     h('span', { className: 'ja-badge', 'data-tone': stateTone }, stateLabel),
                     row.reason ? h('div', { className: 'ja-evidence' }, row.reason + (row.createdId ? ' · #' + row.createdId : '')) : null));
-              })))) : h('p', { className: 'ja-empty' }, '没有工时行。'),
+              })))) : h('p', { className: 'ja-empty' }, '没有操作行。'),
           h('details', null,
             h('summary', { className: 'ja-meta' }, '批次信息'),
             h('dl', { className: 'ja-meta' },
@@ -580,6 +637,14 @@ window.__ModuleLoader__.load({
       name: 'jira-assistant',
       inject: ['slots'],
       apply(ctx) {
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['connection'], (connCtx) => {
+            if (typeof connCtx.connection?.rpc?.call === 'function') {
+              rpcClient = connCtx.connection.rpc;
+              return () => { if (rpcClient === connCtx.connection.rpc) rpcClient = null; };
+            }
+          });
+        }
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: 'Jira 助手',
         }, PanelIcon));

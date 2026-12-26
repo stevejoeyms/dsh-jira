@@ -7,15 +7,15 @@ const need = value => { if (!value) fail(); };
 const keys = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === names.length && names.every(k => Object.hasOwn(value,k));
 const match = (value, re) => typeof value === 'string' && re.exec(value)?.[0] === value;
-const uf = /^[A-Za-z0-9_-]{1,64}$/;
-const project = /^[A-Z][A-Z0-9]{0,31}$/;
+const uf = /^[A-Za-z0-9_.@-]{1,64}$/;
+const project = /^[A-Z][A-Z0-9_]{0,31}$/;
 const ref = /^cred:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-// Jira base address: an HTTPS origin plus, when Jira is served under one, its
-// deployment path (for example https://portal.example.com/jira). Canonical form
-// only: lowercase host, no default port, trailing slash, dot segment,
+// Jira base address: an HTTP/HTTPS origin plus, when Jira is served under one, its
+// deployment path (for example https://portal.example.com/jira or http://jira.corp.local:8080).
+// Canonical form only: lowercase host, no default port, trailing slash, dot segment,
 // percent-encoding, userinfo, query or fragment. Used by the Host draft and deployment file parser.
-const INSTANCE = /^https:\/\/[A-Za-z0-9.\[\]:-]+(?:\/[A-Za-z0-9._~-]+)*$/;
+const INSTANCE = /^https?:\/\/[A-Za-z0-9.\[\]:-]+(?:\/[A-Za-z0-9._~-]+)*$/;
 export const instanceOK = (value) => {
   if (typeof value !== 'string' || value.length > 2048 || !match(value, INSTANCE)) return false;
   try {

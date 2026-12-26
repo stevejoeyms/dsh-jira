@@ -103,9 +103,11 @@ function fakeJira(keyOf = (uf) => uf) {
       }
       if (method === 'PUT') {
         const body = JSON.parse(init.body);
-        assert.deepEqual(Object.keys(body), ['timeSpentSeconds']);
+        assert.deepEqual(Object.keys(body).sort(), ['comment', 'started', 'timeSpentSeconds']);
         assert.equal(new URL(url).searchParams.get('adjustEstimate'), 'leave');
         row.seconds = body.timeSpentSeconds;
+        row.started = body.started;
+        row.comment = body.comment;
         writes.push({ method, url, body });
         return json(wire(row));
       }
@@ -285,7 +287,8 @@ test('commit is single-use, honours expiry and config changes, and native approv
   assert.equal(jira.writes.length, 2);
   assert.deepEqual(jira.writes[0], { method: 'POST', url: `${PREFIX}/issue/1001/worklog?adjustEstimate=leave`,
     body: { started: '2026-12-02T10:00:00.000+0800', timeSpentSeconds: 5400, comment: '实现 Jira 助手' } });
-  assert.deepEqual(jira.writes[1], { method: 'PUT', url: `${PREFIX}/issue/1001/worklog/1?adjustEstimate=leave`, body: { timeSpentSeconds: 5400 } });
+  assert.deepEqual(jira.writes[1], { method: 'PUT', url: `${PREFIX}/issue/1001/worklog/1?adjustEstimate=leave`,
+    body: { started: '2026-12-01T09:00:00.000+0800', comment: '既有工时', timeSpentSeconds: 5400 } });
   const stored = jira.issues.get('TEST-1').worklogs;
   assert.equal(stored.length, 3);
   assert.equal(stored.find((w) => w.id === '1').seconds, 5400);

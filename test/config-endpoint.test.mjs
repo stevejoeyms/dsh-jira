@@ -75,17 +75,19 @@ test('save replaces address, scope and accounts; references are kept by account 
     { uf: 'reader', enabled: true, projects: ['TEST', 'OTHER'] },
     { uf: 'writer', enabled: true, projects: ['OTHER'], token: 'pw2' }]);
   assert.equal(data.instance, 'https://jira-other.invalid/jira');
-  assert.deepEqual(data.accounts.map((a) => [a.uf, a.hasToken]), [['reader', true], ['writer', true]]);
+  // Switching Jira instance drops old credentials unless explicitly re-supplied.
+  assert.deepEqual(data.accounts.map((a) => [a.uf, a.hasToken]), [['reader', false], ['writer', true]]);
   const onDisk = parseDeploymentConfig(await readFile(path, 'utf8'));
-  assert.equal(onDisk.accounts[0].credentialRef, ref, 'reference kept by account');
-  assert.equal(store.tokens.get(ref), 'E:t0ken-1', 'token kept when not resent');
+  const readerNewRef = onDisk.accounts[0].credentialRef;
+  assert.notEqual(readerNewRef, ref, 'fresh credentialRef allocated on instance change');
+  assert.equal(store.tokens.get(ref), undefined, 'old token removed on instance change');
   assert.equal(store.tokens.get(onDisk.accounts[1].credentialRef), 'E:pw2');
   assert.equal(data.digest, onDisk.digest);
   data = await save(data.digest, 'https://jira-other.invalid/jira', ['TEST', 'OTHER'],
-    [{ uf: 'reader', enabled: true, projects: ['TEST'] }]);
+    [{ uf: 'reader', enabled: true, projects: ['TEST'], token: 't0ken-new' }]);
   assert.equal(data.accounts.length, 1);
-  assert.deepEqual([...store.tokens.keys()], [ref], 'a removed account loses its secret');
-  assert.doesNotMatch(JSON.stringify(data), /t0ken-1|pw2|cred:/);
+  assert.deepEqual([...store.tokens.keys()], [readerNewRef], 'a removed account loses its secret');
+  assert.doesNotMatch(JSON.stringify(data), /t0ken-new|pw2|cred:/);
 });
 
 test('save refuses stale digests, malformed drafts and scope widening with precise reasons', async (t) => {
@@ -93,7 +95,7 @@ test('save refuses stale digests, malformed drafts and scope widening with preci
   const data = await endpoint.snapshot();
   await assert.rejects(save('f'.repeat(64), INSTANCE, ['TEST'], []), /STALE_SETTINGS/);
   const cases = [
-    [{ ...base, instance: 'http://jira-test.invalid' }, 'INVALID_INSTANCE', 'instance'],
+    [{ ...base, instance: 'ftp://jira-test.invalid' }, 'INVALID_INSTANCE', 'instance'],
     [{ ...base, instance: INSTANCE + '/' }, 'INVALID_INSTANCE', 'instance'],
     [{ ...base, projects: ['test'] }, 'INVALID_PROJECTS', 'projects'],
     [{ ...base, projects: [] }, 'INVALID_PROJECTS', 'projects'],
@@ -156,20 +158,21 @@ test('verify accepts an unsaved draft without writing the configuration, token o
   assert.equal(JSON.stringify([...store.tokens]), beforeTokens);
   assert.equal(store.verified.size, 0, 'draft verification stores no verdict');
 
-  // An existing account with no typed token reuses the stored credential while
-  // testing a different address/scope. Credential lookup uses the original UF.
+  // Reusing stored credentials is allowed for the same instance (e.g. changing projects),
+  // but changing the instance requires supplying a fresh token.
   const reused = await endpoint.verify({ action: 'verify', digest: data.digest, uf: 'reader',
-    draft: { instance: INSTANCE + '/jira', projects: ['TEST', 'OTHER'], credentialUf: 'reader' } });
+    draft: { instance: INSTANCE, projects: ['TEST', 'OTHER'], credentialUf: 'reader' } });
   assert.equal(reused.verification.status, 'ok');
   assert.deepEqual(verification.calls.at(-1),
-    { instance: INSTANCE + '/jira', uf: 'reader', token: 't0ken-1', projects: ['TEST', 'OTHER'] });
+    { instance: INSTANCE, uf: 'reader', token: 't0ken-1', projects: ['TEST', 'OTHER'] });
   assert.equal((await endpoint.snapshot()).accounts[0].verification, null);
   assert.doesNotMatch(JSON.stringify(reused), /t0ken-1|draft-token|cred:/);
 
   for (const [body, code] of [
+    [{ action: 'verify', digest: data.digest, uf: 'reader', draft: { instance: INSTANCE + '/jira', projects: ['TEST'], credentialUf: 'reader' } }, /TOKEN_REQUIRED_FOR_NEW_INSTANCE/],
     [{ action: 'verify', digest: data.digest, uf: 'newbie', draft: { instance: INSTANCE, projects: ['TEST'] } }, /ACCOUNT_NOT_FOUND/],
     [{ action: 'verify', digest: 'f'.repeat(64), uf: 'newbie', draft: { instance: INSTANCE, projects: ['TEST'], token: 'x' } }, /STALE_SETTINGS/],
-    [{ action: 'verify', digest: data.digest, uf: 'newbie', draft: { instance: 'http://jira-test.invalid', projects: ['TEST'], token: 'x' } }, /INVALID_REQUEST/],
+    [{ action: 'verify', digest: data.digest, uf: 'newbie', draft: { instance: 'ftp://jira-test.invalid', projects: ['TEST'], token: 'x' } }, /INVALID_REQUEST/],
     [{ action: 'verify', digest: data.digest, uf: 'newbie', draft: { instance: INSTANCE, projects: [], token: 'x' } }, /INVALID_REQUEST/],
     [{ action: 'verify', digest: data.digest, uf: 'newbie', draft: { instance: INSTANCE, projects: ['TEST'], token: 'has space' } }, /INVALID_REQUEST/],
     [{ action: 'verify', digest: data.digest, uf: 'newbie', draft: { instance: INSTANCE, projects: ['TEST'], token: 'x', extra: 1 } }, /INVALID_REQUEST/],
@@ -220,9 +223,11 @@ test('a refused save never changes tokens: protection happens first, the store c
   assert.equal((await endpoint.snapshot()).accounts[0].verification.status, 'ok');
   data = await save(data.digest, INSTANCE + '/jira', ['TEST'], [{ uf: 'reader', enabled: true, projects: ['TEST'] }]);
   assert.equal(data.accounts[0].verification, null, 'new address: earlier verification is void');
+  assert.equal(data.accounts[0].hasToken, false, 'new address: old credential is not carried over');
+  data = await save(data.digest, INSTANCE + '/jira', ['TEST'], [{ uf: 'reader', enabled: true, projects: ['TEST'], token: reader.token }]);
   await endpoint.verify({ action: 'verify', digest: data.digest, uf: 'reader' });
   assert.equal(verification.calls.at(-1).instance, INSTANCE + '/jira');
-  assert.equal(verification.calls.at(-1).token, reader.token, 'no re-entry after the address fix');
+  assert.equal(verification.calls.at(-1).token, reader.token);
   data = await save(data.digest, INSTANCE + '/jira', ['TEST', 'OTHER'], [{ uf: 'reader', enabled: true, projects: ['TEST', 'OTHER'] }]);
   assert.equal(data.accounts[0].verification, null, 'wider projects: the new project was never probed');
   assert.equal(data.accounts[0].hasToken, true, 'the token itself survives metadata changes');
@@ -257,7 +262,7 @@ test('verification is bound to its exact subject: stored with a digest, shown on
   assert.equal(store.verified.get(ref).binding, binding(ref, INSTANCE, ['OTHER', 'TEST']));
 });
 
-test('a save whose store commit fails after the file swap does not leave the old verdict on the new configuration', async (t) => {
+test('a save whose store commit fails after the file swap isolates old credentials and never leaks old PAT to a new instance', async (t) => {
   const { path, store, verification, endpoint, save } = await setup(t);
   let data = await endpoint.snapshot();
   data = await save(data.digest, INSTANCE, ['TEST'], [reader]);
@@ -266,17 +271,14 @@ test('a save whose store commit fails after the file swap does not leave the old
   assert.equal(verification.calls.length, 1);
   const originalCommit = store.commit;
   store.commit = async () => { throw new Error('STORE_UNAVAILABLE'); };
-  // New Jira address: the configuration file is replaced, then the store refuses.
+  // New Jira address: the configuration file is replaced with a fresh credentialRef, then cleanup fails.
   await assert.rejects(save(data.digest, 'https://jira-new.invalid', ['TEST'], [{ uf: 'reader', enabled: true, projects: ['TEST'] }]), /STORE_UNAVAILABLE/);
   store.commit = originalCommit;
   assert.equal(parseDeploymentConfig(await readFile(path, 'utf8')).instance, 'https://jira-new.invalid', 'the file was already replaced');
   const snap = await endpoint.snapshot();
   assert.equal(snap.instance, 'https://jira-new.invalid');
   assert.equal(snap.accounts[0].verification, null, 'a verdict for the old address is not shown for the new one');
-  const [ref] = [...store.tokens.keys()];
-  assert.equal(store.verified.get(ref).status, 'ok', 'the old entry is still in the store, but it no longer matches this configuration');
-  data = await endpoint.verify({ action: 'verify', digest: snap.digest, uf: 'reader' });
-  assert.equal(data.accounts[0].verification.status, 'ok');
-  assert.equal(verification.calls.length, 2, 'verification runs again for the new subject');
-  assert.equal(verification.calls.at(-1).instance, 'https://jira-new.invalid');
+  assert.equal(snap.accounts[0].hasToken, false, 'the new instance uses a fresh ref and cannot read the old instance PAT');
+  await assert.rejects(endpoint.verify({ action: 'verify', digest: snap.digest, uf: 'reader' }), /TOKEN_MISSING/);
+  assert.equal(verification.calls.length, 1, 'old PAT was NEVER sent to the new instance');
 });

@@ -10,12 +10,12 @@ const SCRIPT = (method) => "Add-Type -AssemblyName System.Security; " +
 
 // stdin carries transport-base64 of the exact bytes the operation needs: the
 // UTF-8 plaintext for Protect, the protected blob for Unprotect.
-function run(method, bytes, spawnImpl) {
+function run(method, bytes, spawnImpl, platform) {
   return new Promise((resolve, reject) => {
     const finish = (ok) => { if (done) return; done = true; clearTimeout(timer); ok ? resolve(out.trim()) : reject(Object.assign(new Error('DPAPI_UNAVAILABLE'), { detail: errors.trim().slice(-300) })); };
     let out = '', errors = '', done = false, child;
     const timer = setTimeout(() => { child?.kill(); finish(false); }, 20000);
-    if (process.platform !== 'win32') { finish(false); return; }
+    if (platform !== 'win32') { finish(false); return; }
     try { child = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', SCRIPT(method)],
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }); } catch { finish(false); return; }
     child.stdout.on('data', (chunk) => { out += chunk; });
@@ -27,9 +27,9 @@ function run(method, bytes, spawnImpl) {
   });
 }
 
-export function createDpapi({ spawn: spawnImpl = spawn } = {}) {
+export function createDpapi({ spawn: spawnImpl = spawn, platform = spawnImpl === spawn ? process.platform : 'win32' } = {}) {
   return Object.freeze({
-    protect: (text) => run('Protect', Buffer.from(text, 'utf8'), spawnImpl),
-    unprotect: async (text) => Buffer.from(await run('Unprotect', Buffer.from(text, 'base64'), spawnImpl), 'base64').toString('utf8'),
+    protect: (text) => run('Protect', Buffer.from(text, 'utf8'), spawnImpl, platform),
+    unprotect: async (text) => Buffer.from(await run('Unprotect', Buffer.from(text, 'base64'), spawnImpl, platform), 'base64').toString('utf8'),
   });
 }

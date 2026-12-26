@@ -53,9 +53,10 @@ async function expandEpics(reader, epicKeys, fields, epicLinkField, epicOf, rela
   const wanted = epicKeys.map((k) => k.trim()).filter(Boolean);
   if (!wanted.length) return;
   for (const key of wanted) quote(key);
+  const queryFields = epicLinkField && !fields.includes(epicLinkField) ? [...fields, epicLinkField] : fields;
   const found = [];
   for (const chunk of chunks([...new Set(wanted)])) {
-    const result = await reader.search(`issuekey in (${keyList(chunk)})`, { fields, maxResults: 50 });
+    const result = await reader.search(`issuekey in (${keyList(chunk)})`, { fields: queryFields, maxResults: 50 });
     for (const issue of result.issues) {
       issues.set(issue.key, issue);
       epicOf[issue.key] = issue.key;
@@ -72,9 +73,9 @@ async function expandEpics(reader, epicKeys, fields, epicLinkField, epicOf, rela
     const list = keyList(chunk);
     let result;
     try {
-      result = await reader.search(`("Epic Link" in (${list}) OR parent in (${list}))`, { fields, maxResults: 50 });
+      result = await reader.search(`("Epic Link" in (${list}) OR parent in (${list}))`, { fields: queryFields, maxResults: 50 });
     } catch {
-      result = await reader.search(`parent in (${list})`, { fields, maxResults: 50 });
+      result = await reader.search(`parent in (${list})`, { fields: queryFields, maxResults: 50 });
     }
     for (const issue of result.issues) {
       issues.set(issue.key, issue);

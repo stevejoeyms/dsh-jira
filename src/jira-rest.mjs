@@ -55,12 +55,12 @@ function approvedBase(value) {
   // Require a literal absolute URL without ambiguous/encoded path segments, userinfo,
   // backslashes, queries, or fragments. URL normalization must not change the path.
   need(typeof value === 'string' && value.length <= 2048, 'INVALID_BASE_URL');
-  const parts = /^https:\/\/([A-Za-z0-9.\[\]:-]+)((?:\/[A-Za-z0-9._~-]+)*\/?)$/.exec(value);
+  const parts = /^(https?):\/\/([A-Za-z0-9.\[\]:-]+)((?:\/[A-Za-z0-9._~-]+)*\/?)$/.exec(value);
   need(parts?.[0] === value, 'INVALID_BASE_URL');
   let url;
   try { url = new URL(value); } catch { fail('INVALID_BASE_URL'); }
-  need(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash &&
-    url.pathname === (parts[2] || '/'), 'INVALID_BASE_URL');
+  need((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password && !url.search && !url.hash &&
+    url.pathname === (parts[3] || '/'), 'INVALID_BASE_URL');
   return url.origin + url.pathname.replace(/\/$/, '');
 }
 
@@ -91,12 +91,13 @@ function operation(limits, run) {
     .catch((e) => {
       const error = new JiraRestError(dispatched ? 'WRITE_OUTCOME_UNKNOWN' : e instanceof JiraRestError ? e.code : 'REST_FAILURE');
       if (typeof e?.status === 'number') error.status = e.status;
+      if (typeof e?.causeCode === 'string') error.causeCode = e.causeCode;
       throw error;
     })
     .finally(() => { clearTimeout(timer); controller.abort(); });
 }
 
-async function readJSON(response, limits, operationState) {
+async function readJSON(response, limits, operationState, { allowArray = false } = {}) {
   const mime = response.headers?.get('content-type');
   need(typeof mime === 'string' && /^application\/json(?:\s*;|$)/i.test(mime));
   const length = response.headers.get('content-length');
@@ -124,7 +125,7 @@ async function readJSON(response, limits, operationState) {
     parts.push(decoder.decode());
     operationState.bytes += count;
     const json = JSON.parse(parts.join(''));
-    need(dict(json));
+    need(allowArray ? (Array.isArray(json) || dict(json)) : dict(json));
     return json;
   } finally {
     operationState.signal.removeEventListener('abort', cancel);
@@ -160,7 +161,7 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
   const projectAllowed = (key) => need(projectOK(key) && scopeKeys.has(key), 'PROJECT_OUT_OF_SCOPE');
   const issueAllowed = (key) => need(issueOK(key) && scopeKeys.has(key.split('-')[0]), 'ISSUE_OUT_OF_SCOPE');
 
-  async function request(op, path, method = 'GET', body, expectStatus) {
+  async function request(op, path, method = 'GET', body, expectStatus, { allowArray = false } = {}) {
     const url = prefix + path;
     const write = method !== 'GET';
     op.check();
@@ -169,7 +170,15 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
     try {
       response = await transport(url, Object.freeze({ method, redirect: 'manual', credentials: 'omit', cache: 'no-store', signal: op.signal,
         headers: write ? writeHeaders : getHeaders, ...(write ? { body: JSON.stringify(body) } : {}) }));
-    } catch { fail('TRANSPORT_FAILURE'); }
+    } catch (err) {
+      const code = String(err?.cause?.code ?? err?.code ?? '');
+      const error = new JiraRestError('TRANSPORT_FAILURE');
+      if (/CERT|TLS|SSL|SELF_SIGNED|DEPTH_ZERO|UNABLE_TO_VERIFY/i.test(code)) error.causeCode = 'TLS_ERROR';
+      else if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') error.causeCode = 'DNS_ERROR';
+      else if (code === 'ECONNREFUSED') error.causeCode = 'CONNECTION_REFUSED';
+      else if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') error.causeCode = 'TIMEOUT';
+      throw error;
+    }
     try {
       op.check();
       need(response && Number.isInteger(response.status), 'INVALID_RESPONSE');
@@ -181,7 +190,7 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
         throw error;
       }
       if (response.status === 204) { op.check(); return null; }
-      return await readJSON(response, cap, op);
+      return await readJSON(response, cap, op, { allowArray });
     } catch (error) {
       // Discard bodies, Location, and upstream errors; none should escape the adapter.
       if (response?.body && !response.body.locked) void response.body.cancel().catch(() => {});
@@ -194,12 +203,11 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
     const user = await request(op, '/myself');
     // Jira Data Center returns the login name as `name` (typically lower-case)
     // and an opaque user key (for example JIRAUSER10100) as `key`; older
-    // servers use the name as the key. The configured UF matches either,
-    // ignoring case as Jira usernames are case-insensitive. Worklogs and
-    // assignees reference the key, which is what callers compare against.
+    // servers use the name as the key. The configured UF matches key, name,
+    // or emailAddress (case-insensitive).
     const expected = expectedUserKey.toLowerCase();
     const same = (value) => typeof value === 'string' && userOK(value) && value.toLowerCase() === expected;
-    need(user.active === true && userOK(user.key) && (same(user.key) || same(user.name)), 'IDENTITY_MISMATCH');
+    need(user.active === true && userOK(user.key) && (same(user.key) || same(user.name) || same(user.emailAddress)), 'IDENTITY_MISMATCH');
     return { key: user.key };
   }
   async function findIssue(op, key) {
@@ -308,10 +316,53 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
         await identity(op);
         const project = await request(op, '/project/' + projectKey);
         need(project.key === projectKey && idOK(project.id));
-        const data = await request(op, '/mypermissions?projectId=' + project.id + '&permissions=BROWSE_PROJECTS');
+        let data;
+        try {
+          data = await request(op, '/mypermissions?projectId=' + project.id + '&permissions=BROWSE_PROJECTS');
+        } catch (error) {
+          // Older Jira Server/DC builds reject the `permissions` query parameter with 400.
+          if (error instanceof JiraRestError && error.code === 'HTTP_FAILURE' && error.status === 400) {
+            data = await request(op, '/mypermissions?projectId=' + project.id);
+          } else {
+            throw error;
+          }
+        }
         const p = data.permissions?.BROWSE_PROJECTS;
         need(p?.key === 'BROWSE_PROJECTS' && p.havePermission === true, 'PROJECT_ACCESS_DENIED');
         return { projectKey, browse: true };
+      });
+    },
+    async listFields() {
+      return run(async (op) => {
+        await identity(op);
+        const data = await request(op, '/field', 'GET', undefined, 200, { allowArray: true });
+        need(Array.isArray(data), 'INVALID_RESPONSE');
+        return data.filter(dict).map((f) => ({
+          id: typeof f.id === 'string' ? f.id : '',
+          name: typeof f.name === 'string' ? f.name : '',
+          custom: f.custom === true,
+          schema: dict(f.schema) ? f.schema : null,
+        })).filter((f) => f.id);
+      });
+    },
+    async listProjects() {
+      return run(async (op) => {
+        await identity(op);
+        const data = await request(op, '/project', 'GET', undefined, 200, { allowArray: true });
+        need(Array.isArray(data), 'INVALID_RESPONSE');
+        return data.filter(dict).map((p) => ({
+          key: typeof p.key === 'string' ? p.key : '',
+          name: typeof p.name === 'string' ? p.name : '',
+        })).filter((p) => projectOK(p.key));
+      });
+    },
+    async createmeta(projectKey) {
+      projectAllowed(projectKey);
+      return run(async (op) => {
+        await identity(op);
+        const data = await request(op, '/issue/createmeta?projectKeys=' + encodeURIComponent(projectKey) + '&expand=projects.issuetypes.fields');
+        need(dict(data) && Array.isArray(data.projects), 'INVALID_RESPONSE');
+        return data.projects;
       });
     },
     async issue(key) {
@@ -352,6 +403,17 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
       issueAllowed(key);
       need(idOK(id), 'INVALID_WORKLOG_ID');
       return run(async (op) => { await identity(op); return single(op, await findIssue(op, key), id); });
+    },
+    async getComment(key, id) {
+      issueAllowed(key);
+      need(idOK(id), 'INVALID_ISSUE_INPUT');
+      return run(async (op) => {
+        await identity(op);
+        const target = await findIssue(op, key);
+        const raw = await request(op, '/issue/' + target.id + '/comment/' + id);
+        need(dict(raw) && idOK(raw.id) && raw.id === id && typeof raw.body === 'string', 'INVALID_RESPONSE');
+        return { id: raw.id, body: raw.body, authorKey: typeof raw.author?.key === 'string' ? raw.author.key : null };
+      });
     },
     async listWorklogs(key, { display = false } = {}) {
       issueAllowed(key);
@@ -430,7 +492,7 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
         need(before.seconds !== seconds, 'INVALID_OLD_VALUE');
         await approve(op, me.key, { op: 'adjust', issue, issueId: target.id, id, seconds, before, estimate: 'leave' }, ticket);
         const row = normalizeWorklog(await request(op, worklogsPath(target) + '/' + id + '?adjustEstimate=leave',
-          'PUT', { timeSpentSeconds: seconds }), target, id);
+          'PUT', { started: before.started, comment: before.comment, timeSpentSeconds: seconds }), target, id);
         need(row.authorKey === before.authorKey && row.started === before.started && row.comment === before.comment && row.seconds === seconds);
         return { id: row.id };
       });
@@ -456,9 +518,21 @@ function build({ baseUrl, authorization, transport, projects, expectedUserKey, l
       return run(async (op) => {
         const me = await identity(op);
         await approve(op, me.key, { op: 'create', project: projectKey, payload: fields }, ticket);
-        const created = await request(op, '/issue', 'POST', fields, 201);
+        const created = await request(op, '/issue', 'POST', { fields }, 201);
         need(dict(created) && issueOK(created.key) && idOK(created.id) && created.key.split('-')[0] === projectKey, 'INVALID_RESPONSE');
         return { key: created.key, id: created.id };
+      });
+    },
+    async addComment({ issue, body } = {}, ticket) {
+      issueAllowed(issue);
+      need(text(body, 16_384) && body.trim().length > 0, 'INVALID_ISSUE_INPUT');
+      return run(async (op) => {
+        const me = await identity(op);
+        const target = await findIssue(op, issue);
+        await approve(op, me.key, { op: 'comment', issue, issueId: target.id, body }, ticket);
+        const created = await request(op, '/issue/' + target.id + '/comment', 'POST', { body }, 201);
+        need(dict(created) && idOK(created.id), 'INVALID_RESPONSE');
+        return { id: created.id, issue };
       });
     },
     async updateIssue({ issue, fields } = {}, ticket) {

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +10,8 @@ import { defaultProfilesPath, loadProfiles } from './profiles.mjs';
 import { loadCalendar, unavailableCalendar, defaultCalendarPath, CalendarError } from './calendar-cn.mjs';
 import { resolveScope, TREE_FIELDS, SelectorError } from './selectors.mjs';
 import { buildWorkbook } from './xlsx.mjs';
+import { requestHumanConfirmation } from './human-confirm.mjs';
+import { connectJiraAccount } from './account-verify.mjs';
 
 // Host-only real Jira worklog service. The model never receives tokens or the
 // writer. Every Jira mutation requires a frozen ledger whose digest was granted
@@ -31,8 +34,8 @@ const OFFSET_MS = 8 * 3600 * 1000;
 const DAY_LIMIT = 8 * 3600;
 const MAX_ROWS = 50;
 const DEFAULT_TTL = 15 * 60 * 1000;
-const UF_OK = /^[A-Za-z0-9_-]{1,64}$/;
-const ISSUE_OK = /^[A-Z][A-Z0-9]{0,31}-[1-9][0-9]{0,15}$/;
+const UF_OK = /^[A-Za-z0-9_.@-]{1,64}$/;
+const ISSUE_OK = /^[A-Z][A-Z0-9_]{0,31}-[1-9][0-9]{0,15}$/;
 const WORKLOG_ID = /^[1-9][0-9]{0,19}$/;
 const BATCH_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -107,6 +110,7 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
 
   function getDb() {
     if (!db) {
+      if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
       db = new DatabaseSync(dbPath);
       db.exec('PRAGMA busy_timeout=2000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
       db.exec(`CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, digest TEXT NOT NULL, data TEXT NOT NULL,
@@ -169,26 +173,10 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
   // The returned Jira user key (for example JIRAUSER10100) is what author and
   // assignee references carry, so ownership checks use it rather than the UF.
   async function connect({ instance, account, token }) {
-    const schemes = [];
-    if (PAT.test(token)) schemes.push('Bearer ' + token);
-    schemes.push('Basic ' + Buffer.from(account.uf + ':' + token, 'utf8').toString('base64'));
-    let reason = 'AUTH_REJECTED';
-    for (const authorization of schemes) {
-      let status = null;
-      const guarded = async (url, init) => { const response = await transport(url, init); status = response?.status ?? null; return response; };
-      let rest;
-      try {
-        rest = createJiraRest({ baseUrl: instance, authorization, transport: guarded, projects: account.projects, expectedUserKey: account.uf });
-      } catch { throw new WorklogError('INVALID_ACCOUNT'); }
-      try { const me = await rest.myself(); return { authorization, userKey: me.key }; }
-      catch (error) {
-        const code = error?.code;
-        if (code === 'IDENTITY_MISMATCH') { reason = 'IDENTITY_MISMATCH'; continue; }
-        if (code === 'HTTP_FAILURE' && (status === 401 || status === 403)) { reason = 'AUTH_REJECTED'; continue; }
-        throw new WorklogError(code === 'HTTP_FAILURE' && status === 404 ? 'NOT_JIRA' : 'UNREACHABLE');
-      }
-    }
-    throw new WorklogError(reason);
+    const res = await connectJiraAccount({ instance, uf: account.uf, token, projects: account.projects, transport });
+    if (res.ok) return { authorization: res.authorization, userKey: res.userKey };
+    if (res.reason === 'BAD_INSTANCE') throw new WorklogError('INVALID_ACCOUNT');
+    throw new WorklogError(res.reason);
   }
   const mapReadError = (error) => {
     const code = error instanceof JiraRestError ? error.code : 'JIRA_READ_FAILED';
@@ -539,6 +527,7 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
     if (!candidates.length) throw new WorklogError('RESTORE_EMPTY');
     const profiles = await loadProfilesSafe();
     const config = await loadConfig();
+    if (source.instance && source.instance !== config.instance) throw new WorklogError('CONFIG_CHANGED');
     const accounts = new Map(config.accounts.map((a) => [a.uf, a]));
     const readers = new Map();
     const present = new Map();
@@ -583,6 +572,10 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
         }
       }
       const existing = present.get(issueKey);
+      if (!existing) {
+        skipped.push({ issue: r.issue, worklogId: r.worklogId, reason: 'ISSUE_UNAVAILABLE' });
+        continue;
+      }
       const same = existing.some((w) => w.id === r.worklogId ||
         (w.authorKey === entry.userKey && w.started === r.before.started && w.seconds === r.before.seconds && w.comment === r.before.comment));
       if (same) {
@@ -658,8 +651,8 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
     };
   }
 
-  // ── Commit: native DSH approval, then row-by-row write + readback ──────────
-  async function commitBatch(input, { approval, exec, toolName = 'jira_commit' } = {}) {
+  // ── Commit: human confirmation, then row-by-row write + readback ───────────
+  async function commitBatch(input, { userQuestions, approval, exec, toolName = 'jira_commit' } = {}) {
     if (!exactKeys(input, ['batchId', 'digest']) || typeof input.batchId !== 'string' || !BATCH_ID.test(input.batchId) ||
         typeof input.digest !== 'string' || !DIGEST.test(input.digest)) throw new WorklogError('INVALID_REQUEST');
     const { record, batch } = loadBatch(input.batchId);
@@ -674,36 +667,42 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
     const globalAll = (await loadProfilesSafe()).globalMonthlyCheck();
     if (!claim(batch.id, 'preview', 'approving')) throw new WorklogError('BATCH_NOT_PENDING');
 
-    const request = approvalText(batch, { globalAll });
-    let outcome = 'unavailable';
-    if (typeof approval?.request === 'function' && exec?.agent !== undefined) {
-      try {
-        const answer = await approval.request({ agent: exec.agent, toolName,
-          ...(exec.callId !== undefined ? { callId: exec.callId } : {}), ...request,
-          ...(exec.signal !== undefined ? { signal: exec.signal } : {}) });
-        outcome = ['allowed-once', 'rejected', 'cancelled', 'unavailable'].includes(answer) ? answer : 'unavailable';
-      } catch { outcome = 'unavailable'; }
-    }
-    if (outcome !== 'allowed-once') {
-      batch.approval = { outcome, at: now() };
-      writeBatch(batch, outcome === 'rejected' ? 'rejected' : outcome === 'cancelled' ? 'cancelled' : 'unavailable', outcome);
-      return publicBatch(batch, outcome === 'rejected' ? 'rejected' : outcome === 'cancelled' ? 'cancelled' : 'unavailable', outcome, now());
-    }
-    if (!claim(batch.id, 'approving', 'executing')) throw new WorklogError('BATCH_NOT_PENDING');
-    batch.approval = { outcome, at: now() };
-    // Waiting for a human can outlast the ledger window; refuse before any write.
-    if (now() > batch.expiresAt) { writeBatch(batch, 'expired', 'expired'); throw new WorklogError('BATCH_EXPIRED'); }
-    // One writer per account: a concurrent batch must not interleave recheck and writes.
-    const accounts = [...new Set(batch.rows.filter((r) => r.state === 'pending').map((r) => r.uf))];
-    const release = acquireLocks(accounts, batch.id);
-    if (!release) {
-      batch.approval = { outcome: 'busy', at: now() };
-      writeBatch(batch, 'preview', 'busy');
-      throw new WorklogError('BATCH_BUSY');
-    }
     active.add(batch.id);
-    try { return await executeBatch(batch); }
-    finally { active.delete(batch.id); release(); }
+    let release = null;
+    try {
+      const request = approvalText(batch, { globalAll });
+      const outcome = await requestHumanConfirmation({
+        batch,
+        userQuestions,
+        approval,
+        exec,
+        toolName,
+        fallbackRequest: request,
+        globalAll,
+      });
+      if (outcome !== 'allowed-once') {
+        batch.approval = { outcome, at: now() };
+        const status = outcome === 'rejected' ? 'rejected' : outcome === 'cancelled' ? 'cancelled' : 'unavailable';
+        writeBatch(batch, status, outcome);
+        return publicBatch(batch, status, outcome, now());
+      }
+      if (!claim(batch.id, 'approving', 'executing')) throw new WorklogError('BATCH_NOT_PENDING');
+      batch.approval = { outcome, at: now() };
+      // Waiting for a human can outlast the ledger window; refuse before any write.
+      if (now() > batch.expiresAt) { writeBatch(batch, 'expired', 'expired'); throw new WorklogError('BATCH_EXPIRED'); }
+      // One writer per account: a concurrent batch must not interleave recheck and writes.
+      const accounts = [...new Set(batch.rows.filter((r) => r.state === 'pending').map((r) => r.uf))];
+      release = acquireLocks(accounts, batch.id);
+      if (!release) {
+        batch.approval = { outcome: 'busy', at: now() };
+        writeBatch(batch, 'preview', 'busy');
+        throw new WorklogError('BATCH_BUSY');
+      }
+      return await executeBatch(batch);
+    } finally {
+      active.delete(batch.id);
+      release?.();
+    }
   }
 
   async function executeBatch(batch) {
@@ -975,7 +974,14 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
         return { index, reason: 'ASSIGNEE_MISMATCH' };
       }
       if (row.op === 'add') {
-        if (row.restore) continue;
+        if (row.restore) {
+          const issueLogs = issues.get(row.uf + '|' + row.issue)?.logs ?? [];
+          const alreadyExists = issueLogs.some((w) =>
+            w.authorKey === userKey && maybeDate(w.started) === maybeDate(row.started) &&
+            w.seconds === row.seconds && w.comment === row.comment);
+          if (alreadyExists) return { index, reason: 'DUPLICATE_WORKLOG' };
+          continue;
+        }
         const ownership = ownershipCheck(profiles, row, target, userKey);
         if (ownership) return { index, reason: ownership };
         const map = dayMap(userKey, row.day);
@@ -1483,9 +1489,111 @@ export function createWorklogService({ configPath, store, dbPath = ':memory:', t
     return { ok: checks.every((c) => c.ok), checks };
   }
 
+  async function listAccounts() {
+    const config = await loadConfig();
+    return {
+      instance: config.instance,
+      projects: [...config.projects],
+      accounts: config.accounts.map((a) => ({ uf: a.uf, enabled: a.enabled, projects: [...a.projects] })),
+    };
+  }
+
+  async function pickReader(config, { uf, project } = {}) {
+    const account = uf
+      ? config.accounts.find((a) => a.uf.toLowerCase() === String(uf).toLowerCase() && a.enabled)
+      : (project
+        ? config.accounts.find((a) => a.enabled && a.projects.includes(project))
+        : config.accounts.find((a) => a.enabled));
+    if (!account) throw new WorklogError('NO_ACCOUNT_FOR_PROJECT');
+    const token = await tokenFor(account);
+    if (token === null) throw new WorklogError('TOKEN_MISSING');
+    const { authorization, userKey } = await connect({ instance: config.instance, account, token });
+    const reader = createJiraRest({ baseUrl: config.instance, authorization, transport, projects: account.projects, expectedUserKey: userKey });
+    return { account, userKey, reader };
+  }
+
+  async function searchIssues(input = {}) {
+    if (!isObject(input)) throw new WorklogError('INVALID_REQUEST');
+    const config = await loadConfig();
+    const profiles = await loadProfilesSafe();
+    const { account, reader } = await pickReader(config, { uf: input.uf, project: input.project });
+    const fields = Array.isArray(input.fields) && input.fields.length ? input.fields : TREE_FIELDS;
+    const epicLinkField = profiles.epicLinkField();
+    let scoped;
+    try {
+      scoped = await resolveScope(reader, input, { fields, epicLinkField, maxTotal: input.maxTotal ?? 200 });
+    } catch (error) {
+      if (error instanceof SelectorError) throw new WorklogError(error.code);
+      throw new WorklogError(mapReadError(error));
+    }
+    return {
+      instance: config.instance,
+      uf: account.uf,
+      total: scoped.scope.size,
+      warnings: (scoped.errors ?? []).map((e) => e.code),
+      issues: scoped.scope.issues.map((i) => ({
+        key: i.key,
+        id: i.id,
+        relation: scoped.scope.relationOf(i.key),
+        epicKey: scoped.scope.epicOfKey(i.key) || null,
+        fields: i.fields,
+      })),
+    };
+  }
+
+  async function getIssue(input = {}) {
+    if (!isObject(input) || !issueOK(input.issue)) throw new WorklogError('INVALID_REQUEST');
+    const project = input.issue.split('-')[0];
+    const config = await loadConfig();
+    const { account, reader } = await pickReader(config, { uf: input.uf, project });
+    try {
+      const target = await reader.issue(input.issue);
+      const extraFields = Array.isArray(input.fields) && input.fields.length
+        ? (await reader.issueFields(input.issue, input.fields)).fields
+        : null;
+      const transitions = input.includeTransitions === false ? undefined : await reader.transitions(input.issue);
+      const worklogs = input.includeWorklogs === true ? (await reader.listWorklogs(input.issue, { display: true })).rows : undefined;
+      return {
+        instance: config.instance,
+        uf: account.uf,
+        issue: target,
+        ...(extraFields ? { fields: extraFields } : {}),
+        ...(transitions ? { transitions } : {}),
+        ...(worklogs ? { worklogs } : {}),
+      };
+    } catch (error) {
+      throw new WorklogError(mapReadError(error));
+    }
+  }
+
+  async function getMeta(input = {}) {
+    if (!isObject(input)) throw new WorklogError('INVALID_REQUEST');
+    const config = await loadConfig();
+    const profiles = await loadProfilesSafe();
+    const { account, reader } = await pickReader(config, { uf: input.uf, project: input.project });
+    try {
+      const fields = input.includeFields === false ? undefined : await reader.listFields();
+      const projects = input.includeProjects === true
+        ? (await reader.listProjects()).filter((p) => account.projects.includes(p.key))
+        : undefined;
+      const createmeta = input.project ? await reader.createmeta(input.project) : undefined;
+      return {
+        instance: config.instance,
+        uf: account.uf,
+        configuredProjects: [...account.projects],
+        profilesConfigured: profiles.configured,
+        ...(fields ? { fields } : {}),
+        ...(projects ? { projects } : {}),
+        ...(createmeta ? { createmeta } : {}),
+      };
+    } catch (error) {
+      throw new WorklogError(mapReadError(error));
+    }
+  }
+
   return Object.freeze({
     queryIssue, previewBatch, previewRestore, commitBatch, receipt, reconcileBatch,
-    queryWorklogs, runs, holidays, doctor,
+    queryWorklogs, runs, holidays, doctor, listAccounts, searchIssues, getIssue, getMeta,
     close() { if (db) { db.close(); db = null; } },
   });
 }

@@ -1,9 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { loadDeploymentConfig } from './deployment-config.mjs';
 import { createJiraRest, createJiraWorklogWriter, JiraRestError } from './jira-rest.mjs';
 import { defaultProfilesPath, loadProfiles } from './profiles.mjs';
 import { resolveScope, TREE_FIELDS, SelectorError } from './selectors.mjs';
+import { requestHumanConfirmation } from './human-confirm.mjs';
+import { connectJiraAccount } from './account-verify.mjs';
 
 // Host-only Jira issue service: clone, acceptance checklist and transition.
 // Same guarantees as the worklog ledger: frozen plan + digest, native DSH
@@ -30,8 +34,8 @@ const ISSUE_OK = /^[A-Z][A-Z0-9_]{0,31}-[1-9][0-9]{0,15}$/;
 const PROJECT_OK = /^[A-Z][A-Z0-9_]{0,31}$/;
 const FIELD_OK = /^(?:customfield_[1-9][0-9]{0,9}|[a-z][a-zA-Z0-9_]{0,63})$/;
 const RAW_FIELD = /^customfield_[1-9][0-9]{0,9}$/;
-const TERMINAL = new Set(['resolved', 'closed', 'done']);
-const ACCEPTANCE_TYPES = new Set(['story', 'task']);
+const TERMINAL = new Set(['resolved', 'closed', 'done', '已解决', '已关闭', '已完成']);
+const ACCEPTANCE_TYPES = new Set(['story', 'task', '故事', '任务']);
 const NEVER_COPY = new Set(['key', 'id', 'self', 'status', 'resolution', 'resolutiondate', 'created', 'updated', 'creator', 'reporter',
   'worklog', 'comment', 'subtasks', 'issuelinks', 'attachment', 'votes', 'watches', 'timeoriginalestimate', 'timespent',
   'timeestimate', 'aggregatetimespent', 'aggregatetimeoriginalestimate', 'aggregatetimeestimate', 'progress', 'security',
@@ -51,9 +55,13 @@ const maybeDate = (v) => { const ms = Date.parse(v); return Number.isFinite(ms) 
 
 function frozenShape(row) {
   const base = { n: row.n, op: row.op, uf: row.uf, issue: row.issue, state: 'pending' };
+  if (row.op === 'create') return { ...base, targetProject: row.targetProject, payload: row.payload };
   if (row.op === 'clone') return { ...base, source: row.source, sourceId: row.sourceId, targetProject: row.targetProject, payload: row.payload };
+  if (row.op === 'update') return { ...base, issueId: row.issueId, before: row.before ?? null, payload: row.payload };
+  if (row.op === 'comment') return { ...base, issueId: row.issueId, body: row.body };
   if (row.op === 'acc') return { ...base, issueId: row.issueId, field: row.field, before: row.before, after: row.after };
-  return { ...base, issueId: row.issueId, fromName: row.fromName, toName: row.toName, path: row.path, chainMode: row.chainMode,
+  return { ...base, issueId: row.issueId, issueTypeId: row.issueTypeId ?? null, issueTypeName: row.issueTypeName ?? '',
+    fromName: row.fromName, toName: row.toName, path: row.path, chainMode: row.chainMode,
     extras: row.extras, resolutionName: row.resolutionName, accField: row.accField,
     transitionId: row.transitionId, transitionName: row.transitionName,
     payload: row.payload, resolution: row.resolution, terminal: row.terminal };
@@ -70,6 +78,7 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
 
   function getDb() {
     if (!db) {
+      if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
       db = new DatabaseSync(dbPath);
       db.exec('PRAGMA busy_timeout=2000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
       db.exec(`CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, digest TEXT NOT NULL, data TEXT NOT NULL,
@@ -105,25 +114,10 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     catch { throw new IssueError('SECRETS_UNAVAILABLE'); }
   }
   async function connect({ instance, account, token }) {
-    const schemes = [];
-    if (PAT.test(token)) schemes.push('Bearer ' + token);
-    schemes.push('Basic ' + Buffer.from(account.uf + ':' + token, 'utf8').toString('base64'));
-    let reason = 'AUTH_REJECTED';
-    for (const authorization of schemes) {
-      let status = null;
-      const guarded = async (url, init) => { const response = await transport(url, init); status = response?.status ?? null; return response; };
-      let rest;
-      try { rest = createJiraRest({ baseUrl: instance, authorization, transport: guarded, projects: account.projects, expectedUserKey: account.uf }); }
-      catch { throw new IssueError('INVALID_ACCOUNT'); }
-      try { const me = await rest.myself(); return { authorization, userKey: me.key }; }
-      catch (error) {
-        const code = error?.code;
-        if (code === 'IDENTITY_MISMATCH') { reason = 'IDENTITY_MISMATCH'; continue; }
-        if (code === 'HTTP_FAILURE' && (status === 401 || status === 403)) { reason = 'AUTH_REJECTED'; continue; }
-        throw new IssueError(code === 'HTTP_FAILURE' && status === 404 ? 'NOT_JIRA' : 'UNREACHABLE');
-      }
-    }
-    throw new IssueError(reason);
+    const res = await connectJiraAccount({ instance, uf: account.uf, token, projects: account.projects, transport });
+    if (res.ok) return { authorization: res.authorization, userKey: res.userKey };
+    if (res.reason === 'BAD_INSTANCE') throw new IssueError('INVALID_ACCOUNT');
+    throw new IssueError(res.reason);
   }
   const mapReadError = (error) => {
     const code = error instanceof JiraRestError ? error.code : 'JIRA_READ_FAILED';
@@ -547,13 +541,18 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     for (const key of keys) {
       const project = key.split('-')[0];
       const accField = profiles.accField(project);
+      // P0-03: Block bypassing ACC validation via transition screen fields.
+      if (accField && Object.hasOwn(extras, accField)) throw new IssueError('ACC_USE_DEDICATED_ACTION', { field: accField });
       const chain = profiles.statusChain(project);
       let target, transitions;
       try {
-        target = await reader.issueFields(key, ['status', 'resolution', ...(accField ? [accField] : [])]);
+        target = await reader.issueFields(key, ['status', 'resolution', 'issuetype', ...(accField ? [accField] : [])]);
         transitions = await reader.transitions(key);
       } catch (error) { throw new IssueError(mapReadError(error)); }
       const current = String(target.fields.status?.name ?? '');
+      const issueTypeName = String(target.fields.issuetype?.name ?? '');
+      const issueTypeId = target.fields.issuetype?.id ? String(target.fields.issuetype.id) : null;
+      const isAccType = issueTypeName ? ACCEPTANCE_TYPES.has(issueTypeName.toLowerCase()) : false;
       const lower = (s) => s.toLowerCase();
       let path, chainMode = false, finalName;
       const direct = input.to !== undefined ? findTransition(transitions, input.to) : null;
@@ -579,8 +578,8 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
         finalName = chain[at + 1];
       }
       const terminal = path[path.length - 1].terminal;
-      if (path.some((s) => s.terminal)) {
-        if (!accField) throw new IssueError('ACC_FIELD_UNCONFIGURED');
+      const enforceAcc = isAccType && accField !== null;
+      if (path.some((s) => s.terminal) && enforceAcc) {
         if (!checklistComplete(parseChecklist(target.fields[accField]))) throw new IssueError('ACC_NOT_COMPLETE');
       }
       const first = findTransition(transitions, path[0].toName);
@@ -592,16 +591,122 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
         transitionId = first.id; transitionName = first.name; resolution = payload.resolution?.name ?? null;
       }
       rows.push({ n: rows.length + 1, op: 'transition', uf: input.uf, issue: key, issueId: target.id,
-        fromName: current, toName: finalName, path, chainMode, extras, resolutionName, terminal, accField: accField || null,
-        transitionId, transitionName, payload, resolution, state: 'pending' });
+        issueTypeId, issueTypeName, fromName: current, toName: finalName, path, chainMode, extras, resolutionName, terminal,
+        accField: enforceAcc ? accField : null, transitionId, transitionName, payload, resolution, state: 'pending' });
     }
     const batch = newBatch(rows, { instance: config.instance, configDigest: config.digest,
       warnings: [...(rows.some((r) => r.terminal) ? ['TRANSITION_TERMINAL'] : []), ...selectorWarnings] });
     return freeze(batch, 'preview', null);
   }
 
-  // ── Commit: native DSH approval, recheck, row-by-row write + readback ─────
-  async function commitBatch(input, { approval, exec, toolName = 'jira_commit' } = {}) {
+  // ── Generic Create / Update / Comment (no profiles.json required) ──────────
+  async function previewCreate(input) {
+    if (!isObject(input) || !keysWithin(input, ['uf', 'project', 'issueType', 'summary', 'description', 'parent', 'estimate', 'fields', 'items']) ||
+        typeof input.uf !== 'string') throw new IssueError('INVALID_REQUEST');
+    const specs = Array.isArray(input.items)
+      ? input.items
+      : [{ project: input.project, issueType: input.issueType, summary: input.summary, description: input.description,
+        parent: input.parent, estimate: input.estimate, fields: input.fields }];
+    if (!specs.length || specs.length > MAX_ROWS) throw new IssueError('INVALID_REQUEST');
+    const profiles = await loadProfilesSafe();
+    const config = await loadConfig();
+    const account = accountFor(config, input.uf);
+    const { reader } = await readerFor(config, account);
+    const rows = [];
+    for (const spec of specs) {
+      if (!isObject(spec) || !projectOK(spec.project) || !text(spec.summary, 1024)) throw new IssueError('INVALID_REQUEST');
+      if (!account.projects.includes(spec.project)) throw new IssueError('OUT_OF_SCOPE');
+      const issueTypeObj = isObject(spec.issueType)
+        ? spec.issueType
+        : (typeof spec.issueType === 'string' && spec.issueType.trim() ? { name: spec.issueType.trim() } : { name: 'Task' });
+      const payload = {
+        ...(isObject(spec.fields) ? spec.fields : {}),
+        project: { key: spec.project },
+        issuetype: issueTypeObj,
+        summary: spec.summary.trim(),
+        ...(typeof spec.description === 'string' ? { description: spec.description } : {}),
+        ...(spec.parent ? { parent: { key: spec.parent } } : {}),
+        ...(spec.estimate ? { timetracking: { originalEstimate: estimateWithUnit(spec.estimate) } } : {}),
+      };
+      // Enforce project required_fields if configured in profiles.json (P0-03).
+      if (profiles.configured) {
+        const reqFields = profiles.requiredFields(spec.project) ?? [];
+        const missing = [];
+        for (const reqName of reqFields) {
+          const id = profiles.isLogical(reqName) ? profiles.fieldId(reqName) : reqName;
+          const val = id ? payload[id] : payload[reqName];
+          const empty = val === undefined || val === null || (typeof val === 'string' && !val.trim()) || (Array.isArray(val) && val.length === 0);
+          if (empty) missing.push(reqName);
+        }
+        if (missing.length) throw new IssueError('REQUIRED_FIELD_MISSING', { project: spec.project, missing });
+      }
+      if (spec.parent) {
+        if (!issueOK(spec.parent)) throw new IssueError('INVALID_REQUEST');
+        if (!account.projects.includes(spec.parent.split('-')[0])) throw new IssueError('OUT_OF_SCOPE');
+        try { await reader.issue(spec.parent); } catch (error) { throw new IssueError(mapReadError(error)); }
+      }
+      if (JSON.stringify(payload).length > 65_536) throw new IssueError('INVALID_REQUEST');
+      rows.push({ n: rows.length + 1, op: 'create', uf: input.uf, issue: '(new)', targetProject: spec.project, payload, state: 'pending' });
+    }
+    const batch = newBatch(rows, { instance: config.instance, configDigest: config.digest, warnings: [] });
+    return freeze(batch, 'preview', null);
+  }
+
+  async function previewUpdate(input) {
+    if (!isObject(input) || !keysWithin(input, ['uf', 'issue', 'fields', 'items']) || typeof input.uf !== 'string') throw new IssueError('INVALID_REQUEST');
+    const specs = Array.isArray(input.items) ? input.items : [{ issue: input.issue, fields: input.fields }];
+    if (!specs.length || specs.length > MAX_ROWS) throw new IssueError('INVALID_REQUEST');
+    const profiles = await loadProfilesSafe();
+    const config = await loadConfig();
+    const account = accountFor(config, input.uf);
+    const { reader } = await readerFor(config, account);
+    const rows = [];
+    for (const spec of specs) {
+      if (!isObject(spec) || !issueOK(spec.issue) || !isObject(spec.fields) || !Object.keys(spec.fields).length) throw new IssueError('INVALID_REQUEST');
+      const project = spec.issue.split('-')[0];
+      if (!account.projects.includes(project)) throw new IssueError('OUT_OF_SCOPE');
+      const fieldKeys = Object.keys(spec.fields);
+      const accField = profiles.accField(project);
+      for (const k of fieldKeys) {
+        if (!FIELD_OK.test(k)) throw new IssueError('INVALID_REQUEST');
+        // P0-03: ACC field must use dedicated `acc` action; protected system fields cannot be overwritten directly.
+        if (accField && k === accField) throw new IssueError('ACC_USE_DEDICATED_ACTION', { field: k });
+        if (NEVER_COPY.has(k) || k === 'project' || k === 'issuetype' || k === 'parent') throw new IssueError('FIELD_NOT_COPYABLE', { field: k });
+      }
+      if (JSON.stringify(spec.fields).length > 65_536) throw new IssueError('INVALID_REQUEST');
+      let target, beforeFields;
+      try {
+        target = await reader.issue(spec.issue);
+        const fetched = await reader.issueFields(spec.issue, fieldKeys);
+        beforeFields = fetched.fields ?? {};
+      } catch (error) { throw new IssueError(mapReadError(error)); }
+      rows.push({ n: rows.length + 1, op: 'update', uf: input.uf, issue: spec.issue, issueId: target.id, before: beforeFields, payload: spec.fields, state: 'pending' });
+    }
+    const batch = newBatch(rows, { instance: config.instance, configDigest: config.digest, warnings: [] });
+    return freeze(batch, 'preview', null);
+  }
+
+  async function previewComment(input) {
+    if (!isObject(input) || !keysWithin(input, ['uf', 'issue', 'body', 'items']) || typeof input.uf !== 'string') throw new IssueError('INVALID_REQUEST');
+    const specs = Array.isArray(input.items) ? input.items : [{ issue: input.issue, body: input.body }];
+    if (!specs.length || specs.length > MAX_ROWS) throw new IssueError('INVALID_REQUEST');
+    const config = await loadConfig();
+    const account = accountFor(config, input.uf);
+    const { reader } = await readerFor(config, account);
+    const rows = [];
+    for (const spec of specs) {
+      if (!isObject(spec) || !issueOK(spec.issue) || !text(spec.body, 16_384)) throw new IssueError('INVALID_REQUEST');
+      if (!account.projects.includes(spec.issue.split('-')[0])) throw new IssueError('OUT_OF_SCOPE');
+      let target;
+      try { target = await reader.issue(spec.issue); } catch (error) { throw new IssueError(mapReadError(error)); }
+      rows.push({ n: rows.length + 1, op: 'comment', uf: input.uf, issue: spec.issue, issueId: target.id, body: spec.body, state: 'pending' });
+    }
+    const batch = newBatch(rows, { instance: config.instance, configDigest: config.digest, warnings: [] });
+    return freeze(batch, 'preview', null);
+  }
+
+  // ── Commit: human confirmation, recheck, row-by-row write + readback ──────
+  async function commitBatch(input, { userQuestions, approval, exec, toolName = 'jira_commit' } = {}) {
     if (!isObject(input) || !keysWithin(input, ['batchId', 'digest', 'accepted']) || typeof input.batchId !== 'string' || !BATCH_ID.test(input.batchId) ||
         typeof input.digest !== 'string' || !DIGEST.test(input.digest)) throw new IssueError('INVALID_REQUEST');
     if (input.accepted !== undefined && typeof input.accepted !== 'boolean') throw new IssueError('INVALID_REQUEST');
@@ -615,35 +720,39 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     if (batch.rows.some((r) => r.op === 'acc') && input.accepted !== true) throw new IssueError('ACCEPTANCE_REQUIRED');
     if (!claim(batch.id, 'preview', 'approving')) throw new IssueError('BATCH_NOT_PENDING');
 
-    const request = approvalText(batch);
-    let outcome = 'unavailable';
-    if (typeof approval?.request === 'function' && exec?.agent !== undefined) {
-      try {
-        const answer = await approval.request({ agent: exec.agent, toolName,
-          ...(exec.callId !== undefined ? { callId: exec.callId } : {}), ...request,
-          ...(exec.signal !== undefined ? { signal: exec.signal } : {}) });
-        outcome = ['allowed-once', 'rejected', 'cancelled', 'unavailable'].includes(answer) ? answer : 'unavailable';
-      } catch { outcome = 'unavailable'; }
-    }
-    if (outcome !== 'allowed-once') {
-      batch.approval = { outcome, at: now() };
-      const status = outcome === 'rejected' ? 'rejected' : outcome === 'cancelled' ? 'cancelled' : 'unavailable';
-      writeBatch(batch, status, outcome);
-      return publicBatch(batch, status, outcome, now());
-    }
-    if (!claim(batch.id, 'approving', 'executing')) throw new IssueError('BATCH_NOT_PENDING');
-    batch.approval = { outcome, at: now() };
-    if (now() > batch.expiresAt) { writeBatch(batch, 'expired', 'expired'); throw new IssueError('BATCH_EXPIRED'); }
-    const accounts = [...new Set(batch.rows.filter((r) => r.state === 'pending').map((r) => r.uf))];
-    const release = acquireLocks(accounts, batch.id);
-    if (!release) {
-      batch.approval = { outcome: 'busy', at: now() };
-      writeBatch(batch, 'preview', 'busy');
-      throw new IssueError('BATCH_BUSY');
-    }
     active.add(batch.id);
-    try { return await executeBatch(batch); }
-    finally { active.delete(batch.id); release(); }
+    let release = null;
+    try {
+      const request = approvalText(batch);
+      const outcome = await requestHumanConfirmation({
+        batch,
+        userQuestions,
+        approval,
+        exec,
+        toolName,
+        fallbackRequest: request,
+      });
+      if (outcome !== 'allowed-once') {
+        batch.approval = { outcome, at: now() };
+        const status = outcome === 'rejected' ? 'rejected' : outcome === 'cancelled' ? 'cancelled' : 'unavailable';
+        writeBatch(batch, status, outcome);
+        return publicBatch(batch, status, outcome, now());
+      }
+      if (!claim(batch.id, 'approving', 'executing')) throw new IssueError('BATCH_NOT_PENDING');
+      batch.approval = { outcome, at: now() };
+      if (now() > batch.expiresAt) { writeBatch(batch, 'expired', 'expired'); throw new IssueError('BATCH_EXPIRED'); }
+      const accounts = [...new Set(batch.rows.filter((r) => r.state === 'pending').map((r) => r.uf))];
+      release = acquireLocks(accounts, batch.id);
+      if (!release) {
+        batch.approval = { outcome: 'busy', at: now() };
+        writeBatch(batch, 'preview', 'busy');
+        throw new IssueError('BATCH_BUSY');
+      }
+      return await executeBatch(batch);
+    } finally {
+      active.delete(batch.id);
+      release?.();
+    }
   }
 
   async function walkTransition(writer, row, entry, ticket, persist, resetApproved) {
@@ -704,13 +813,18 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
         if (action.baseUrl !== batch.instance || action.userKey !== entry.userKey) return false;
         const tid = row.stepTransitionId ?? row.transitionId;
         const pl = row.stepPayload ?? row.payload;
-        const ok = row.op === 'clone'
+        const ok = (row.op === 'clone' || row.op === 'create')
           ? action.op === 'create' && action.project === row.targetProject && JSON.stringify(action.payload) === JSON.stringify(row.payload)
-          : row.op === 'acc'
+          : row.op === 'update'
             ? action.op === 'update' && action.issue === row.issue && action.issueId === row.issueId &&
-              JSON.stringify(action.payload) === JSON.stringify({ [row.field]: JSON.stringify(row.after) })
-            : action.op === 'transition' && action.issue === row.issue && action.issueId === row.issueId &&
-              action.transitionId === tid && JSON.stringify(action.payload) === JSON.stringify(pl && Object.keys(pl).length ? pl : null);
+              JSON.stringify(action.payload) === JSON.stringify(row.payload)
+            : row.op === 'comment'
+              ? action.op === 'comment' && action.issue === row.issue && action.issueId === row.issueId && action.body === row.body
+              : row.op === 'acc'
+                ? action.op === 'update' && action.issue === row.issue && action.issueId === row.issueId &&
+                  JSON.stringify(action.payload) === JSON.stringify({ [row.field]: JSON.stringify(row.after) })
+                : action.op === 'transition' && action.issue === row.issue && action.issueId === row.issueId &&
+                  action.transitionId === tid && JSON.stringify(action.payload) === JSON.stringify(pl && Object.keys(pl).length ? pl : null);
         if (!ok) return false;
         approved = true;
         return true;
@@ -723,7 +837,9 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
       persist('executing', 'allowed-once');
       let result;
       try {
-        if (row.op === 'clone') result = await writer.createIssue({ fields: row.payload }, ticket);
+        if (row.op === 'clone' || row.op === 'create') result = await writer.createIssue({ fields: row.payload }, ticket);
+        else if (row.op === 'update') result = await writer.updateIssue({ issue: row.issue, fields: row.payload }, ticket);
+        else if (row.op === 'comment') result = await writer.addComment({ issue: row.issue, body: row.body }, ticket);
         else if (row.op === 'acc') result = await writer.updateIssue({ issue: row.issue, fields: { [row.field]: JSON.stringify(row.after) } }, ticket);
         else if (row.path.length === 1) result = await writer.doTransition({ issue: row.issue, transitionId: row.transitionId,
           fields: Object.keys(row.payload).length ? row.payload : undefined }, ticket);
@@ -735,7 +851,8 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
         row.reason = code === 'WRITE_NOT_AUTHORIZED' ? 'WRITE_NOT_AUTHORIZED' : code;
         pause(row.reason); break;
       }
-      if (row.op === 'clone') { row.createdKey = result.key; row.createdId = result.id; }
+      if (row.op === 'clone' || row.op === 'create') { row.createdKey = result.key; row.createdId = result.id; }
+      if (row.op === 'comment') { row.createdId = result.id; }
       try {
         await readbackRow(writer, row, entry);
       } catch (error) {
@@ -764,7 +881,56 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     }
     return false;
   }
+  function fieldMatches(expected, actual) {
+    if (expected === actual) return true;
+    if (Array.isArray(expected) && Array.isArray(actual)) {
+      return expected.length === actual.length && expected.every((item, i) => fieldMatches(item, actual[i]));
+    }
+    if (isObject(expected) && isObject(actual)) {
+      const expKeys = Object.keys(expected);
+      if (!expKeys.length) return Object.keys(actual).length === 0;
+      return expKeys.every((k) => {
+        if (!Object.hasOwn(actual, k)) return false;
+        if (k === 'name' && typeof expected[k] === 'string' && typeof actual[k] === 'string') {
+          return expected[k].toLowerCase() === actual[k].toLowerCase();
+        }
+        if ((k === 'id' || k === 'key') && (typeof expected[k] === 'string' || typeof expected[k] === 'number')) {
+          return String(expected[k]) === String(actual[k]);
+        }
+        return fieldMatches(expected[k], actual[k]);
+      });
+    }
+    return false;
+  }
+
   async function readbackRow(writer, row, entry) {
+    if (row.op === 'create') {
+      const submittedKeys = Object.keys(row.payload ?? {}).filter((k) => FIELD_OK.test(k));
+      const checkKeys = [...new Set(['project', 'summary', 'issuetype', ...submittedKeys])];
+      const check = await writer.issueFields(row.createdKey, checkKeys);
+      if (row.createdId && String(check.id) !== String(row.createdId)) throw new IssueError('READBACK_MISMATCH');
+      if (check.fields.project?.key !== row.targetProject) throw new IssueError('READBACK_MISMATCH');
+      for (const k of submittedKeys) {
+        if (k === 'timetracking') continue; // Jira normalizes estimate display format (e.g. "2h" vs "2h 0m")
+        if (!fieldMatches(row.payload[k], check.fields[k])) throw new IssueError('READBACK_MISMATCH');
+      }
+      return;
+    }
+    if (row.op === 'update') {
+      const checkKeys = Object.keys(row.payload ?? {}).filter((k) => FIELD_OK.test(k));
+      const check = await writer.issueFields(row.issue, checkKeys);
+      for (const k of checkKeys) {
+        if (!fieldMatches(row.payload[k], check.fields[k])) throw new IssueError('READBACK_MISMATCH');
+      }
+      return;
+    }
+    if (row.op === 'comment') {
+      if (!row.createdId) throw new IssueError('READBACK_MISMATCH');
+      const got = await writer.getComment(row.issue, row.createdId);
+      if (got.body !== row.body) throw new IssueError('READBACK_MISMATCH');
+      if (!got.authorKey || got.authorKey !== entry.userKey) throw new IssueError('READBACK_MISMATCH');
+      return;
+    }
     if (row.op === 'clone') {
       const wantVersions = row.payload.fixVersions !== undefined;
       const check = await writer.issueFields(row.createdKey, ['project', 'issuetype', 'summary', ...(wantVersions ? ['fixVersions'] : [])]);
@@ -814,10 +980,24 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     }
     for (const row of pending) {
       const entry = connection.get(row.uf);
-      const project = row.op === 'clone' ? row.targetProject : row.issue.split('-')[0];
+      const project = (row.op === 'clone' || row.op === 'create') ? row.targetProject : row.issue.split('-')[0];
       if (!entry.account.projects.includes(project)) return { index: row.n - 1, reason: 'OUT_OF_SCOPE' };
       try {
-        if (row.op === 'acc') {
+        if (row.op === 'create') {
+          if (row.payload?.parent?.key) await entry.reader.issue(row.payload.parent.key);
+        } else if (row.op === 'update') {
+          const checkKeys = Object.keys(row.payload ?? {}).filter((k) => FIELD_OK.test(k));
+          const check = await entry.reader.issueFields(row.issue, checkKeys);
+          if (String(check.id) !== String(row.issueId)) return { index: row.n - 1, reason: 'ISSUE_CHANGED' };
+          if (row.before) {
+            for (const k of checkKeys) {
+              if (!sameValue(row.before[k], check.fields[k])) return { index: row.n - 1, reason: 'OLD_VALUE_CHANGED' };
+            }
+          }
+        } else if (row.op === 'comment') {
+          const check = await entry.reader.issue(row.issue);
+          if (String(check.id) !== String(row.issueId)) return { index: row.n - 1, reason: 'ISSUE_CHANGED' };
+        } else if (row.op === 'acc') {
           const check = await entry.reader.issueFields(row.issue, ['issuetype', row.field]);
           if (String(check.id) !== String(row.issueId)) return { index: row.n - 1, reason: 'ISSUE_CHANGED' };
           const current = parseChecklist(check.fields[row.field]);
@@ -825,6 +1005,9 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
         } else if (row.op === 'transition') {
           const check = await entry.reader.issueFields(row.issue, ['status', 'issuetype']);
           if (String(check.id) !== String(row.issueId)) return { index: row.n - 1, reason: 'ISSUE_CHANGED' };
+          if (row.issueTypeId && String(check.fields.issuetype?.id ?? '') !== String(row.issueTypeId)) {
+            return { index: row.n - 1, reason: 'ISSUE_CHANGED' };
+          }
           if (String(check.fields.status?.name ?? '').toLowerCase() !== row.fromName.toLowerCase()) return { index: row.n - 1, reason: 'ISSUE_CHANGED' };
           const transitions = await entry.reader.transitions(row.issue);
           if (row.path.length === 1) {
@@ -862,7 +1045,7 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
     if (record.status === 'executing') {
       for (const row of batch.rows) if (row.state === 'pending') { row.state = 'not_executed'; row.reason = 'BATCH_PAUSED'; }
     }
-    const eligible = batch.rows.filter((r) => r.state === 'dispatching' || r.state === 'unknown');
+    const eligible = batch.rows.filter((r) => r.state === 'dispatching' || r.state === 'unknown' || r.state === 'needs_reconcile');
     if (!eligible.length) {
       if (record.status === 'executing') {
         const allVerified = batch.rows.every((r) => r.state === 'verified');
@@ -889,6 +1072,34 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
             if (check.projectKey === row.targetProject) {
               row.state = 'verified'; row.reason = 'RECONCILED_FOUND'; row.verifiedAt = now(); delete row.ticket;
             } else { row.state = 'needs_reconcile'; row.reason = 'RECONCILE_AMBIGUOUS'; }
+          } else { row.state = 'needs_reconcile'; row.reason = 'RECONCILE_AMBIGUOUS'; }
+        } else if (row.op === 'create') {
+          if (row.createdKey) {
+            try {
+              await readbackRow(entry.reader, row, entry);
+              row.state = 'verified'; row.reason = 'RECONCILED_FOUND'; row.verifiedAt = now(); delete row.ticket;
+            } catch (err) {
+              row.state = 'needs_reconcile';
+              row.reason = err instanceof IssueError && err.code === 'READBACK_MISMATCH' ? 'RECONCILE_AMBIGUOUS' : 'RECONCILE_UNAVAILABLE';
+            }
+          } else { row.state = 'needs_reconcile'; row.reason = 'RECONCILE_AMBIGUOUS'; }
+        } else if (row.op === 'update') {
+          const checkKeys = Object.keys(row.payload ?? {}).filter((k) => FIELD_OK.test(k));
+          const check = await entry.reader.issueFields(row.issue, checkKeys);
+          const allAfter = checkKeys.every((k) => fieldMatches(row.payload[k], check.fields[k]));
+          const allBefore = row.before && checkKeys.every((k) => fieldMatches(row.before[k], check.fields[k]));
+          if (allAfter) { row.state = 'verified'; row.reason = 'RECONCILED_FOUND'; row.verifiedAt = now(); delete row.ticket; }
+          else if (allBefore) { row.state = 'not_applied'; row.reason = 'RECONCILED_ABSENT'; delete row.ticket; }
+          else { row.state = 'needs_reconcile'; row.reason = 'RECONCILE_AMBIGUOUS'; }
+        } else if (row.op === 'comment') {
+          if (row.createdId) {
+            try {
+              await readbackRow(entry.reader, row, entry);
+              row.state = 'verified'; row.reason = 'RECONCILED_FOUND'; row.verifiedAt = now(); delete row.ticket;
+            } catch (err) {
+              row.state = 'needs_reconcile';
+              row.reason = err instanceof IssueError && err.code === 'READBACK_MISMATCH' ? 'RECONCILE_AMBIGUOUS' : 'RECONCILE_UNAVAILABLE';
+            }
           } else { row.state = 'needs_reconcile'; row.reason = 'RECONCILE_AMBIGUOUS'; }
         } else if (row.op === 'acc') {
           const check = await entry.reader.issueFields(row.issue, [row.field]);
@@ -917,7 +1128,7 @@ export function createIssueService({ configPath, store, dbPath = ':memory:', tra
   }
 
   return Object.freeze({
-    previewClone, previewAcc, previewTransition, commitBatch, reconcileBatch,
+    previewCreate, previewUpdate, previewComment, previewClone, previewAcc, previewTransition, commitBatch, reconcileBatch,
     close() { if (db) { db.close(); db = null; } },
   });
 }

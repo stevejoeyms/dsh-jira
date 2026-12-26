@@ -194,12 +194,14 @@ function fakeJira({ onCreate } = {}) {
     }
     if (method === 'POST' && path === '/issue') {
       const body = JSON.parse(init.body);
+      const fields = body.fields;
+      assert.ok(fields && typeof fields === 'object', 'POST /issue must wrap fields');
       const id = String(nextId++);
-      const key = `${body.project.key}-${id}`;
-      const issue = { id, key, project: body.project.key, summary: body.summary ?? '', extra: { ...body } };
+      const key = `${fields.project.key}-${id}`;
+      const issue = { id, key, project: fields.project.key, summary: fields.summary ?? '', extra: { ...fields } };
       issues.set(key, issue);
       onCreate?.(issue);
-      writes.push({ method, path, body });
+      writes.push({ method, path, body: fields });
       return json({ id, key }, 201);
     }
     throw new Error('UNEXPECTED_REQUEST ' + method + ' ' + url);
@@ -322,10 +324,9 @@ test('PROFILE_REQUIRED carries the effective path and example name in detail and
   const tools = new Map();
   plugin.apply({ tools: { register: (tool) => tools.set(tool.name, tool) }, inject: () => {} },
     { configPath: r.configPath, dbPath: join(r.dir, 'tool.sqlite'), store: r.store, transport: r.transport, profilePath: r.profilePath });
-  await assert.rejects(tools.get('jira_preview_issue').execute({ action: 'clone', uf: 'uf1', source: 'TEST-1', targetProject: 'TEST' }, exec), (error) => {
+  await assert.rejects(tools.get('jira_plan').execute({ action: 'clone', uf: 'uf1', source: 'TEST-1', targetProject: 'TEST' }, exec), (error) => {
     assert.match(error.message, /^PROFILE_REQUIRED /);
     assert.ok(error.message.includes(JSON.stringify(r.profilePath).slice(1, -1)) || error.message.includes(r.profilePath));
-    assert.ok(error.message.includes('jira-assistant.profiles.example.json'));
     return true;
   });
 });

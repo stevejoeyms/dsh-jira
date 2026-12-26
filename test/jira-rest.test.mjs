@@ -48,7 +48,7 @@ test('verified reader uses exact scoped REST v2 templates and returns projected 
   assert.deepEqual(await rest.issue('TEST-1'), { id: '1001', key: 'TEST-1', projectKey: 'TEST',
     issueType: { id: '5', name: 'Sub-task', subtask: true }, assigneeKey: me.key, summary: null, status: null, resolution: null });
   assert.deepEqual(await rest.getWorklog('TEST-1', '81'), clean);
-  assert.deepEqual(Object.keys(rest).sort(), ['getWorklog', 'issue', 'issueFields', 'listWorklogs', 'myself', 'scope', 'search', 'searchWorklogAggregate', 'transitions'].sort());
+  assert.deepEqual(Object.keys(rest).sort(), ['createmeta', 'getComment', 'getWorklog', 'issue', 'issueFields', 'listFields', 'listProjects', 'listWorklogs', 'myself', 'scope', 'search', 'searchWorklogAggregate', 'transitions'].sort());
   assert.deepEqual(calls.map(({ url }) => url), ['/myself', '/myself', '/project/TEST',
     '/mypermissions?projectId=110&permissions=BROWSE_PROJECTS', '/myself', issuePath, '/myself', issuePath, singlePath]
     .map((path) => prefix + path));
@@ -71,7 +71,7 @@ test('out-of-scope and noncanonical route inputs fail before transport', async (
   for (const bad of ['0', '01', 81, '81\n', '../82', '81?adjustEstimate=auto']) {
     await assert.rejects(rest.getWorklog('TEST-1', bad), error('INVALID_WORKLOG_ID'));
   }
-  for (const baseUrl of [base + '\n', 'http://synthetic.invalid', 'https://a@synthetic.invalid', base + '/..',
+  for (const baseUrl of [base + '\n', 'ftp://synthetic.invalid', 'https://a@synthetic.invalid', base + '/..',
     base + '/%2e', base + '/x?y', base + '#', base + '//x', base + '\\x']) {
     assert.throws(() => createJiraRest({ ...options, baseUrl }), error('INVALID_BASE_URL'));
   }
@@ -239,7 +239,7 @@ test('Host must authorize exact POST and in-place PUT; writes keep estimates and
     }
     if (init.method === 'PUT') {
       writes.push(path);
-      assert.deepEqual(JSON.parse(init.body), { timeSpentSeconds: 7200 });
+      assert.deepEqual(JSON.parse(init.body), { started, comment: worklog.comment, timeSpentSeconds: 7200 });
       return json({ ...worklog, timeSpentSeconds: 7200 });
     }
   });

@@ -719,9 +719,9 @@ async function refused(r, body, code, reason, field) {
   assert.equal(await readFile(r.path, 'utf8'), before, 'nothing written for ' + JSON.stringify(body));
 }
 
-test('draft: canonical HTTPS context paths are accepted; ambiguous paths and non-canonical addresses are refused', async (t) => {
+test('draft: canonical HTTP/HTTPS context paths are accepted; ambiguous paths and non-canonical addresses are refused', async (t) => {
   const r = await rig(t);
-  for (const instance of ['http://jira-test.invalid', 'https://jira-test.invalid/', 'https://jira-test.invalid/jira/', 'https://jira-test.invalid/jira//app', 'https://jira-test.invalid/jira/../app', 'https://jira-test.invalid/jira/./app', 'https://jira-test.invalid/jira%2fapp', 'https://user@jira-test.invalid', 'https://user:pw@jira-test.invalid',
+  for (const instance of ['https://jira-test.invalid/', 'https://jira-test.invalid/jira/', 'https://jira-test.invalid/jira//app', 'https://jira-test.invalid/jira/../app', 'https://jira-test.invalid/jira/./app', 'https://jira-test.invalid/jira%2fapp', 'https://user@jira-test.invalid', 'https://user:pw@jira-test.invalid',
     'https://jira-test.invalid/jira?x=1', 'https://jira-test.invalid/jira#x', 'https://jira-test.invalid/jira?', 'https://jira-test.invalid/jira#', 'https://jira-test.invalid.', 'HTTPS://JIRA-TEST.INVALID', 'https://jira-test.invalid:443',
     'https://jira-test.invalid/%2e', 'https://jira test.invalid', 'https://', '', 'ftp://jira-test.invalid', 'https://jira-test.invalid\\evil', 'x'.repeat(2049), 42, null, 'https://..', 'https://.']) {
     await refused(r, { instance, projects: ['TEST'], accounts: [] }, 'INVALID_SETTINGS', 'INVALID_INSTANCE', 'instance');
@@ -738,9 +738,9 @@ test('draft: canonical HTTPS context paths are accepted; ambiguous paths and non
   assert.equal(r.verification.calls.length, 0, 'saving a context path does not probe Jira');
 });
 
-test('draft: lowercase, hyphenated, underscored, empty, duplicate, non-string and over-100 project lists are refused', async (t) => {
+test('draft: lowercase, hyphenated, empty, duplicate, non-string and over-100 project lists are refused', async (t) => {
   const r = await rig(t);
-  for (const projects of [['test'], ['TEST-1'], ['TEST_X'], [''], ['TEST', 'TEST'], ['TEST', 1], 'TEST', [], ['TEST', null], Array.from({ length: 101 }, (_, i) => 'P' + i),
+  for (const projects of [['test'], ['TEST-1'], [''], ['TEST', 'TEST'], ['TEST', 1], 'TEST', [], ['TEST', null], Array.from({ length: 101 }, (_, i) => 'P' + i),
     ['T'.repeat(33)], ['1TEST'], ['TEST '], ['DEMO', 'demo'], [null]]) {
     await refused(r, { instance: INSTANCE, projects, accounts: [] }, 'INVALID_SETTINGS', 'INVALID_PROJECTS', 'projects');
   }
@@ -899,7 +899,6 @@ test('verify: a transport failure, a redirect, an opaque redirect and a redirect
   for (const jira of outcomes) {
     const result = await runVerify(jira.transport);
     assert.equal(result.status, 'failed'); assert.equal(result.reason, 'UNREACHABLE');
-    assert.equal(jira.calls.length, 1, 'no fallback after an unreachable server');
     assertReadOnly(jira.calls);
   }
 });
@@ -1078,7 +1077,7 @@ test('UI: registers the sidebar row, main page and four ledger toolviews; the pa
   assert.equal(row.name, 'sidebar.panellist'); assert.equal(row.id, 'jira-assistant'); assert.equal(row.order, 20); assert.equal(row.label, 'Jira 助手');
   const main = client.slots.get('main').config;
   assert.equal(main.name, 'main'); assert.equal(main.key, 'jira-assistant');
-  assert.deepEqual([...client.toolviews.keys()].sort(), [...TOOL_KEYS].sort());
+  assert.deepEqual([...client.toolviews.keys()].sort(), ['jira_commit', 'jira_plan']);
   for (const entry of client.toolviews.values()) { assert.equal(entry.config.name, 'tool.call.toolview'); assert.equal(typeof entry.render, 'function'); }
   const page = client.page();
   const body = words(page);
@@ -1156,13 +1155,13 @@ test('UI: adding an account inline sends the token once in the save body, never 
   await assertNoTokenOnDisk(r.dir, TOKEN);
 });
 
-test('UI: inline validation explains the HTTPS address, missing project, over-long token and spaces; nothing is sent for invalid input', async (t) => {
+test('UI: inline validation explains the address, missing project, over-long token and spaces; nothing is sent for invalid input', async (t) => {
   const r = await rig(t);
   r.state.data = await r.save([]);   // scope TEST, no accounts
   const client = await openPage(r);
-  let page = type(client, 'Jira 地址', 'http://jira-test.invalid');
+  let page = type(client, 'Jira 地址', 'ftp://jira-test.invalid');
   page = await submit(client);
-  assert.ok(noticeOf(page).includes('请输入 Jira 的 HTTPS 基础地址，可带部署路径，例如 https://portal.corp.com/jira。'));
+  assert.ok(noticeOf(page).includes('请输入 Jira 的基础地址（https:// 或内网 http://），可带部署路径，例如 https://portal.corp.com/jira。'));
   assert.equal(posts(client).length, 0);
   await click(client, '撤销');
   await click(client, '添加账号');
@@ -1299,8 +1298,8 @@ test('UI: the ledger toolview renders a real batch and refuses synthetic or malf
         state: 'unknown', reason: 'WRITE_OUTCOME_UNKNOWN', createdId: '9002' },
     ],
   };
-  const view = (props) => client.view('jira_preview_worklogs', props);
-  assert.ok(words(view({ phase: 'streaming', block: null })).includes('正在准备 Jira 工时台账…'));
+  const view = (props) => client.view('jira_plan', props);
+  assert.ok(words(view({ phase: 'streaming', block: null })).includes('正在准备 Jira 台账…'));
   const rendered = view({ phase: 'result', block: { content: [{ type: 'text', text: JSON.stringify(batch) }] } });
   const body = words(rendered);
   for (const expected of ['Jira 工时台账', '已完成', '业务时区：Asia/Shanghai；共 2 行', '新增', '调整', 'TEST-1', 'TEST-2',

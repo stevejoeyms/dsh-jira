@@ -71,12 +71,14 @@ function fakeJira() {
     }
     if (method === 'POST' && path === '/issue') {
       const body = JSON.parse(init.body);
+      const fields = body.fields;
+      assert.ok(fields && typeof fields === 'object', 'POST /issue must wrap fields');
       const id = String(nextId++);
-      const key = `${body.project.key}-${id}`;
+      const key = `${fields.project.key}-${id}`;
       const issue = addIssue(key, { id, typeName: 'Task' });
-      issue.summary = body.summary ?? '';
-      issue.extra = { ...body };
-      writes.push({ method, path, body });
+      issue.summary = fields.summary ?? '';
+      issue.extra = { ...fields };
+      writes.push({ method, path, body: fields });
       return json({ id, key }, 201);
     }
     if ((match = /^\/issue\/(\d+)$/.exec(path)) && method === 'PUT') {

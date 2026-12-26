@@ -1,21 +1,21 @@
 {
   "name": "dsh-jira-assistant",
-  "version": "0.1.0-preview.21",
+  "version": "0.2.0-preview.1",
   "displayName": "Jira 助手",
-  "description": "Jira 助手：左侧栏账号配置与规则说明，以及需本人审批的 Jira 工时台账（查询、预览、写入、回执与对账）",
+  "description": "Jira 助手：左侧栏账号配置与规则说明，支持自由查询与带真人台账确认的 Jira 工时/工单操作",
   "type": "module",
   "main": "index.mjs",
   "files": [
     "index.mjs",
     "cordis.patch.yml",
     "README.md",
-    "src/mock-host.mjs",
-    "src/fixture.mjs",
     "src/worklog-rules.mjs",
     "src/worklog-service.mjs",
     "src/config-endpoint.mjs",
     "src/deployment-config.mjs",
     "src/deployment-settings.mjs",
+    "src/human-confirm.mjs",
+    "src/secret-protector.mjs",
     "client.js",
     "locale/zh.json",
     "locale/en.json",
@@ -44,7 +44,14 @@
       "patch": "./cordis.patch.yml"
     },
     "client": {
-      "platform": "web"
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-connection"
+      ]
     }
   },
   "exports": {
